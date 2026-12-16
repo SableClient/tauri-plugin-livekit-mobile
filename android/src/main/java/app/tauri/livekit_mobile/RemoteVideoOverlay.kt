@@ -7,6 +7,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.core.view.doOnLayout
+import androidx.core.view.doOnNextLayout
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
@@ -501,7 +502,7 @@ internal class RemoteVideoOverlay(
                         webView?.removeOnLayoutChangeListener(hostLayoutListener)
                         // The window is restored after the transition, so the
                         // reported rect only lines up again on the next layout.
-                        webView?.doOnLayout { refreshPlacement() }
+                        webView?.doOnNextLayout { refreshPlacement() }
                     }
                     renderer?.translationZ = if (enabled) 1f else 0f
                     refreshPlacement()
