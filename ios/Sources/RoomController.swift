@@ -267,6 +267,7 @@ final class RoomController: NSObject {
     }
 
     callId = args.callId
+    let answered = callKitController?.adoptAnsweredCall(callId: args.callId) ?? false
     channel = args.channel
     lastError = nil
     microphoneEnabled = false
@@ -319,7 +320,7 @@ final class RoomController: NSObject {
     // CallKit has to accept the call before connecting; answered calls already did.
     var outgoingCall: UUID?
     if let callerName = args.callerName, let callKitController,
-      callKitController.isCallKitAvailable, !callKitController.hasAnsweredCall
+      callKitController.isCallKitAvailable, !answered
     {
       let uuid = UUID()
       let failure = await withCheckedContinuation { continuation in

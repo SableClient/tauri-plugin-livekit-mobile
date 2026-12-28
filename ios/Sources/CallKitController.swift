@@ -78,7 +78,28 @@ final class CallKitController: NSObject {
   private var appRequestedActions: Set<UUID> = []
 
   private var answeredCalls: Set<UUID> = []
-  var hasAnsweredCall: Bool { !answeredCalls.isEmpty }
+
+  static let systemCallPending = Notification.Name("LivekitMobileSystemCallPending")
+  static let systemCallSettled = Notification.Name("LivekitMobileSystemCallSettled")
+  static let systemAnswerExpired = Notification.Name("LivekitMobileSystemAnswerExpired")
+
+  private var pendingCalls: Set<UUID> = []
+
+  private func markPending(_ uuid: UUID) {
+    pendingCalls.insert(uuid)
+    NotificationCenter.default.post(name: Self.systemCallPending, object: nil)
+  }
+
+  private func settle(_ uuid: UUID) {
+    guard pendingCalls.remove(uuid) != nil, pendingCalls.isEmpty else { return }
+    NotificationCenter.default.post(name: Self.systemCallSettled, object: nil)
+  }
+
+  func adoptAnsweredCall(callId: String) -> Bool {
+    guard let uuid = answeredCalls.first else { return false }
+    bind(uuid: uuid, callId: callId)
+    return true
+  }
 
   /// Actions deferred until providerDidBegin fires.
   private var pendingStartupActions: [() -> Void] = []
@@ -356,7 +377,9 @@ final class CallKitController: NSObject {
     if let callId = callByUUID.removeValue(forKey: uuid) {
       uuidByCallId.removeValue(forKey: callId)
       endedCallIds.insert(callId)
+      endedCallIds.insert(uuid.uuidString)
     }
+    settle(uuid)
     appRequestedActions.remove(uuid)
     answeredCalls.remove(uuid)
     incomingPayloads.removeValue(forKey: uuid)
@@ -410,6 +433,7 @@ final class CallKitController: NSObject {
     // callId, so the call-scoped surfaces can address it in the meantime.
     bind(uuid: uuid, callId: uuid.uuidString)
     systemState[uuid] = .pending
+    markPending(uuid)
     if let roomId {
       incomingPayloads[uuid] = IncomingCallPayload(
         roomId: roomId, callerName: callerName, notificationEventId: notificationEventId,
@@ -418,7 +442,7 @@ final class CallKitController: NSObject {
 
     let update = CXCallUpdate()
     update.localizedCallerName = callerName
-    update.hasVideo = hasVideo
+    update.hasVideo = true
     update.supportsGrouping = false
     update.supportsUngrouping = false
     update.supportsDTMF = false
@@ -617,6 +641,16 @@ final class CallKitController: NSObject {
       pending.action.fulfill(withDateConnected: Date())
       log("Fulfilled pending answer for \(uuid)")
     }
+    settle(uuid)
+  }
+
+  private func expireAnswer(uuid: UUID) {
+    provider?.reportCall(with: uuid, endedAt: nil, reason: .failed)
+    forget(uuid: uuid)
+    let endAction = SystemCallAction.end(uuid: uuid.uuidString)
+    enqueue(endAction)
+    triggerToJS("callkit_event", data: endAction)
+    NotificationCenter.default.post(name: Self.systemAnswerExpired, object: nil)
   }
 
   /// Fulfills a pending system-initiated end action. Called by JS after
@@ -1018,6 +1052,8 @@ final class CallKitController: NSObject {
     lastAppRequestedMute = nil
     ignoreFirstUnmuteAfterRemoteAnswer = false
     appRequestedActions.removeAll()
+    answeredCalls.removeAll()
+    for uuid in pendingCalls { settle(uuid) }
     callByUUID.removeAll()
     uuidByCallId.removeAll()
     endedCallIds.removeAll()
@@ -1241,6 +1277,7 @@ extension CallKitController: CXProviderDelegate {
     }
     let uuid = action.callUUID
     answeredCalls.insert(uuid)
+    markPending(uuid)
 
     // Re-gate audio engine before activation.
     setEngine(.none, reason: "answering call")
@@ -1251,6 +1288,7 @@ extension CallKitController: CXProviderDelegate {
       // App-initiated: JS pre-answered via answerSystemCall.
       ignoreFirstUnmuteAfterRemoteAnswer = true
       action.fulfill(withDateConnected: Date())
+      settle(uuid)
       log("App-initiated answer fulfilled for \(uuid)")
     } else {
       // System-initiated: defer fulfillment, JS fulfills via fulfillAnswerCall.
@@ -1269,6 +1307,7 @@ extension CallKitController: CXProviderDelegate {
         guard let self else { return }
         if let pending = self.pendingAnswerActions.removeValue(forKey: uuid) {
           pending.action.fail()
+          self.expireAnswer(uuid: uuid)
           log("Auto-failed pending answer for \(uuid) after 30s timeout")
         }
       }
@@ -1381,7 +1420,9 @@ extension CallKitController: CXProviderDelegate {
     // not be fulfilled or failed by the provider delegate." So this only drops
     // any deferred copy, which would otherwise be fulfilled later by JS.
     if let callAction = action as? CXCallAction {
-      pendingAnswerActions.removeValue(forKey: callAction.callUUID)
+      if pendingAnswerActions.removeValue(forKey: callAction.callUUID) != nil {
+        expireAnswer(uuid: callAction.callUUID)
+      }
       pendingEndActions.removeValue(forKey: callAction.callUUID)
     }
     log("CXAction timed out: \(action)")
