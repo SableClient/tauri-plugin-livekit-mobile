@@ -1189,6 +1189,17 @@ final class WireContractTests: XCTestCase {
     XCTAssertEqual(RoomController.microphoneGain(.nan), 1)
   }
 
+  func testEncryptedCallsLeaveDynacastOff() {
+    let keyProvider = RoomController.makeKeyProvider(keyMaterial: [])
+    XCTAssertTrue(
+      RoomController.makeRoomOptions(e2eeOptions: nil, audioProcessing: AudioCaptureOptions())
+        .dynacast)
+    XCTAssertFalse(
+      RoomController.makeRoomOptions(
+        e2eeOptions: E2EEOptions(keyProvider: keyProvider), audioProcessing: AudioCaptureOptions()
+      ).dynacast)
+  }
+
   func testMicrophoneGainScalesAndClipsSamples() {
     var samples: [Float] = [100, -100, 20000, -20000]
     samples.withUnsafeMutableBufferPointer {

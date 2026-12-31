@@ -1094,7 +1094,7 @@ final class RoomController: NSObject {
     return provider
   }
 
-  /// The room options for every attempt, encrypted or not: the SDK defaults
+  /// The room options for every attempt: the SDK defaults
   /// leave adaptive stream and dynacast off, and would suspend the local
   /// camera as soon as the app backgrounds, which freezes the video in PiP.
   nonisolated static func makeRoomOptions(
@@ -1107,7 +1107,7 @@ final class RoomController: NSObject {
       defaultAudioCaptureOptions: audioProcessing,
       defaultVideoPublishOptions: videoPublishOptions(video?.screen, codec: true),
       defaultAudioPublishOptions: AudioPublishOptions(red: e2eeOptions == nil),
-      adaptiveStream: true, dynacast: true,
+      adaptiveStream: true, dynacast: e2eeOptions == nil,
       suspendLocalVideoTracksInBackground: false,
       e2eeOptions: e2eeOptions,
       singlePeerConnection: true)
