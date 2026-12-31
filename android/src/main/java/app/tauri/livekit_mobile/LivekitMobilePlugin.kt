@@ -296,9 +296,11 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
 
     private val localVideoOverlay = LocalVideoOverlay(webViewProvider = { hostWebView })
 
-    /** The consent dialog carries no arguments of its own. */
-    private var pendingScreenShareCallId: String? = null
-    private var pendingScreenShareAudio = false
+    private data class ScreenShareConsent(val invoke: Invoke, val callId: String, val audio: Boolean)
+
+    /** The consent dialog carries no arguments of its own, and the activity
+     * result has the same single callback slot as a permission request. */
+    private val pendingScreenShare = SinglePermissionRequest<ScreenShareConsent>()
 
     private val pictureInPicture =
         NativeCallPictureInPicture(activity) { active -> videoOverlay.setFullWindow(active) }
@@ -470,6 +472,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
             return
         }
+        cancelPendingConnect(args.callId)
         // End the system call alongside the LiveKit room.
         callController.endCall(args.callId)
         controller.disconnect(args.callId, invoke)
@@ -482,8 +485,16 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
             return
         }
+        cancelPendingConnect(args.callId)
         callController.endCall(args.callId)
         controller.cancelConnect(args.callId, invoke)
+    }
+
+    /** A connect still waiting for its permission prompt is in flight too. */
+    private fun cancelPendingConnect(callId: String) {
+        pendingPermission
+            .cancelIf { it is PendingPermission.Connect && it.args.callId == callId }
+            ?.let { reject(it.invoke, NativeCallWire.ERR_CANCELLED) }
     }
 
     @Command
@@ -495,6 +506,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
             return
         }
+        if (!args.enabled) settlePrompt { it is PendingPermission.Microphone }
         if (args.enabled &&
             controller.isActiveCall(args.callId) &&
             !hasRecordAudioPermission()
@@ -512,6 +524,11 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         controller.setMicrophoneEnabled(args.callId, args.enabled, invoke)
+    }
+
+    /** Switching off replaces a switch-on that is still waiting for its prompt. */
+    private fun settlePrompt(replaced: (PendingPermission) -> Boolean) {
+        pendingPermission.cancelIf(replaced)?.invoke?.resolve(controller.snapshotJson())
     }
 
     @Command
@@ -564,6 +581,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
             return
         }
+        if (!args.enabled) settlePrompt { it is PendingPermission.Camera }
         if (args.enabled &&
             controller.isActiveCall(args.callId) &&
             !hasCameraPermission()
@@ -619,6 +637,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         if (!args.enabled) {
+            pendingScreenShare.cancel()?.invoke?.resolve(controller.snapshotJson())
             controller.setScreenShareEnabled(args.callId, false, null, false, invoke)
             return
         }
@@ -628,8 +647,11 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
             return
         }
-        pendingScreenShareCallId = args.callId
-        pendingScreenShareAudio = args.audio
+        val consent = ScreenShareConsent(invoke, args.callId, args.audio)
+        if (!pendingScreenShare.begin(invoke.id, consent)) {
+            reject(invoke, NativeCallWire.ERR_BUSY)
+            return
+        }
         runCatching {
                 startActivityForResult(
                     invoke,
@@ -638,25 +660,21 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
                 )
             }
             .onFailure {
-                pendingScreenShareCallId = null
+                pendingScreenShare.complete(invoke.id)
                 reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
             }
     }
 
     @ActivityCallback
     fun handleScreenCaptureConsent(invoke: Invoke, result: ActivityResult) {
-        val callId = pendingScreenShareCallId
-        pendingScreenShareCallId = null
+        // Null once a stop or a teardown already settled this invoke.
+        val consent = pendingScreenShare.complete(invoke.id) ?: return
         val data = result.data
-        if (callId == null) {
-            reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
-            return
-        }
         if (result.resultCode != Activity.RESULT_OK || data == null) {
             invoke.resolve(controller.snapshotJson())
             return
         }
-        controller.setScreenShareEnabled(callId, true, data, pendingScreenShareAudio, invoke)
+        controller.setScreenShareEnabled(consent.callId, true, data, consent.audio, invoke)
     }
 
     /**
@@ -790,6 +808,22 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             NativeCallEncryption.decodeEntry(args.identity, args.keyIndex, args.key)
         if (material == null) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
+            return
+        }
+        // The provider only exists once the connect runs, so a key that arrives
+        // during its permission prompt joins the ones it will install.
+        val connecting = pendingPermission.peek() as? PendingPermission.Connect
+        if (connecting != null && connecting.args.callId == args.callId &&
+            !connecting.args.encryptionKeys.isNullOrEmpty()
+        ) {
+            connecting.args.encryptionKeys =
+                connecting.args.encryptionKeys.orEmpty() +
+                    NativeCallEncryptionKeyEntry().apply {
+                        identity = args.identity
+                        keyIndex = args.keyIndex
+                        key = args.key
+                    }
+            invoke.resolve(controller.snapshotJson())
             return
         }
         controller.setEncryptionKey(args.callId, material, invoke)
@@ -1059,6 +1093,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
         NativeCallActionRouter.shared.detach(callActionHandler)
         // A pending permission invoke must settle before the room is torn down.
         pendingPermission.cancel()?.let { reject(it.invoke, NativeCallWire.ERR_CANCELLED) }
+        pendingScreenShare.cancel()?.let { reject(it.invoke, NativeCallWire.ERR_CANCELLED) }
         pictureInPicture.dispose()
         // Release the overlay on the main thread before dispose() parks it:
         // teardown must never wait on a blocked looper to drop EGL resources.

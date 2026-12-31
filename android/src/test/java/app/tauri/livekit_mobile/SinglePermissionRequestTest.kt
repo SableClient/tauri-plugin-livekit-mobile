@@ -67,4 +67,17 @@ class SinglePermissionRequestTest {
     fun `cancel with nothing in flight hands back nothing`() {
         assertNull(SinglePermissionRequest<String>().cancel())
     }
+
+    @Test
+    fun `a newer command only cancels the request it replaces`() {
+        val requests = SinglePermissionRequest<String>()
+        requests.begin(1L, "camera")
+
+        assertNull(requests.cancelIf { it == "microphone" })
+        assertEquals("camera", requests.peek())
+
+        assertEquals("camera", requests.cancelIf { it == "camera" })
+        assertNull(requests.complete(1L))
+        assertTrue(requests.begin(2L, "camera"))
+    }
 }

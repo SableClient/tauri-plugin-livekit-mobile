@@ -34,6 +34,11 @@ internal class SinglePermissionRequest<T> {
     /** Drops whatever is in flight, for teardown. */
     fun cancel(): T? = clear()
 
+    /** Drops the in-flight request when a newer command makes it moot. */
+    fun cancelIf(moot: (T) -> Boolean): T? = pending?.takeIf(moot)?.also { clear() }
+
+    fun peek(): T? = pending
+
     private fun clear(): T? {
         val request = pending
         pendingId = null
