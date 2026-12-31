@@ -188,6 +188,7 @@ struct ReportIncomingCallArgs: Decodable {
   let hasVideo: Bool?
   let roomId: String?
   let expiresAtMs: Double?
+  let notificationEventId: String?
 }
 
 struct EndSystemCallArgs: Decodable {
@@ -873,7 +874,8 @@ final class LivekitMobilePlugin: Plugin {
       }
       callKitController.reportIncomingCall(
         uuid: uuid, callerName: args.callerName, roomId: args.roomId ?? args.callId,
-        hasVideo: args.hasVideo ?? false, expiresAt: args.expiresAtMs.map { $0 / 1000 }
+        hasVideo: args.hasVideo ?? false, notificationEventId: args.notificationEventId,
+        expiresAt: args.expiresAtMs.map { $0 / 1000 }
       ) { code in
         Self.settle(invoke, code)
       }

@@ -23,7 +23,7 @@ final class CallKitController: NSObject {
 
   // MARK: - Core
 
-  private var provider: CXProvider?
+  private(set) var provider: CXProvider?
   private var controller: CXCallController?
 
   /// Whether CallKit's provider has signaled readiness via providerDidBegin.
@@ -62,15 +62,12 @@ final class CallKitController: NSObject {
   /// bridge command.
   private var pendingEndActions: [UUID: (action: CXEndCallAction, enqueuedAt: DispatchTime)] = [:]
 
-  /// Track app-initiated mute action UUIDs to suppress feedback loops
-  /// when CXSetMutedCallAction echoes back through the delegate.
+  /// Mute actions the app requested itself, which must not be applied to the
+  /// room a second time.
   private var appInitiatedMuteActionIds: Set<UUID> = []
-  /// Last mute value requested by the app (suppresses iOS 17+ system echo).
-  private var lastAppRequestedMute: Bool?
-
-  /// When true, skip the first unmute action arriving after a remote answer
-  /// to suppress a transient echo from the system UI.
-  private var ignoreFirstUnmuteAfterRemoteAnswer = false
+  /// Calls the system currently shows as muted. A system action repeating this
+  /// state is an echo; any other one is the user pressing the button.
+  private var mutedCalls: Set<UUID> = []
 
   /// UUIDs whose current answer/end action the app itself requested. The
   /// provider delegate fulfills those directly; anything else came from the
@@ -102,7 +99,7 @@ final class CallKitController: NSObject {
   }
 
   /// Actions deferred until providerDidBegin fires.
-  private var pendingStartupActions: [() -> Void] = []
+  private var pendingStartupActions: [(run: () -> Void, cancel: () -> Void)] = []
 
   /// How many times `providerDidReset` has replaced the provider this launch.
   private var providerRebuilds = 0
@@ -155,6 +152,7 @@ final class CallKitController: NSObject {
 
   private var storefrontCountry: String?
   private var storefrontKnown = false
+  private var sessionActivated = false
   private var storefrontTask: Task<Void, Never>?
   private var localeObserver: NSObjectProtocol?
 
@@ -208,7 +206,7 @@ final class CallKitController: NSObject {
     if let localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
   }
 
-  private func updateStorefront(_ country: String?) {
+  func updateStorefront(_ country: String?) {
     storefrontCountry = country
     storefrontKnown = true
     refreshRegion()
@@ -224,27 +222,15 @@ final class CallKitController: NSObject {
       }
       for pending in pendingAnswerActions.values { pending.action.fail() }
       for pending in pendingEndActions.values { pending.action.fail() }
-      let startupActions = pendingStartupActions
-      discardCallState()
-      provider?.invalidate()
-      provider = nil
-      controller = nil
-      providerReady = false
-      pushRegistry?.desiredPushTypes = []
-      pushRegistry?.delegate = nil
-      pushRegistry = nil
-      voipToken = nil
-      UIApplication.shared.isIdleTimerDisabled = false
-      applyAudioSessionOwnership()
-      for action in startupActions { action() }
+      stopCallKit()
       return
     }
     guard provider == nil else { return }
     // A storefront becoming available must not interrupt an ongoing VoIP call.
     guard roomController?.snapshot().callId == nil else { return }
-    controller = CXCallController()
+    controller = CXCallController(queue: .main)
     provider = CXProvider(configuration: Self.makeProviderConfiguration())
-    provider?.setDelegate(self, queue: nil)
+    provider?.setDelegate(self, queue: .main)
     providerRebuilds = 0
     let observer = CXCallObserver()
     for call in observer.calls {
@@ -255,6 +241,23 @@ final class CallKitController: NSObject {
     }
     applyAudioSessionOwnership()
     setupPushKit()
+  }
+
+  /// Hands calls back to LiveKit alone. PushKit goes too: a VoIP push that
+  /// cannot be reported to CallKit gets the app terminated.
+  private func stopCallKit() {
+    discardCallState()
+    provider?.invalidate()
+    provider = nil
+    controller = nil
+    providerReady = false
+    sessionActivated = false
+    pushRegistry?.desiredPushTypes = []
+    pushRegistry?.delegate = nil
+    pushRegistry = nil
+    voipToken = nil
+    UIApplication.shared.isIdleTimerDisabled = false
+    applyAudioSessionOwnership()
   }
 
   /// One configuration source so the provider can be rebuilt identically after
@@ -340,11 +343,27 @@ final class CallKitController: NSObject {
 
   @objc private nonisolated func handleMediaServicesReset(_ notification: Notification) {
     Task { @MainActor [weak self] in
-      guard let self, ownsAudioSession else { return }
-      log("Media services were reset: full media stack re-activation required")
-      setEngine(.none, reason: "media services reset")
-      triggerToJS("callkit_event", data: .end(uuid: ""))
+      self?.rebuildAudio()
     }
+  }
+
+  /// Every audio object is orphaned by a media services reset, so the engine is
+  /// released and created again against a freshly configured session.
+  private func rebuildAudio() {
+    log("Media services were reset: rebuilding audio")
+    setEngine(.none, reason: "media services reset")
+    guard ownsAudioSession else {
+      setEngine(.default, reason: "media services reset")
+      return
+    }
+    guard sessionActivated, applyAudioSessionMode() else { return }
+    do {
+      try AVAudioSession.sharedInstance().setActive(true)
+    } catch {
+      log("Audio session not reactivated: \(error.localizedDescription)")
+      return
+    }
+    setEngine(.default, reason: "media services reset")
   }
 
   // MARK: - UUID ↔ callId
@@ -382,7 +401,9 @@ final class CallKitController: NSObject {
       endedCallIds.insert(uuid.uuidString)
     }
     settle(uuid)
+    pendingAnswerActions.removeValue(forKey: uuid)?.action.fail()
     appRequestedActions.remove(uuid)
+    mutedCalls.remove(uuid)
     answeredCalls.remove(uuid)
     incomingPayloads.removeValue(forKey: uuid)
     systemState[uuid] = .removed
@@ -427,7 +448,9 @@ final class CallKitController: NSObject {
       outcome(.unavailable)
       return
     }
-    if callByUUID[uuid] != nil {
+    // The push and the synced event share one UUID, so a call answered or
+    // declined through either must not ring again through the other.
+    guard callByUUID[uuid] == nil, !endedCallIds.contains(uuid.uuidString) else {
       outcome(nil)
       return
     }
@@ -442,13 +465,9 @@ final class CallKitController: NSObject {
         hasVideo: hasVideo)
     }
 
-    let update = CXCallUpdate()
+    let update = Self.makeCallUpdate()
     update.localizedCallerName = callerName
     update.hasVideo = true
-    update.supportsGrouping = false
-    update.supportsUngrouping = false
-    update.supportsDTMF = false
-    update.supportsHolding = false
 
     // Begin a background task so the incoming-call report window survives
     // even if the app is backgrounded before the report completes.
@@ -486,7 +505,7 @@ final class CallKitController: NSObject {
             .filteredBySensitiveParticipants:
             provider?.reportCall(with: uuid, endedAt: nil, reason: .declinedElsewhere)
             forget(uuid: uuid)
-            triggerToJS("callkit_event", data: .end(uuid: uuid.uuidString))
+            publish(.end(uuid: uuid.uuidString))
             log("Incoming call filtered by the system for \(uuid)")
             return
           default:
@@ -500,6 +519,15 @@ final class CallKitController: NSObject {
       systemState[uuid] = .reported
       if let expiresAt { endUnanswered(uuid: uuid, at: expiresAt) }
     }
+  }
+
+  private static func makeCallUpdate() -> CXCallUpdate {
+    let update = CXCallUpdate()
+    update.supportsGrouping = false
+    update.supportsUngrouping = false
+    update.supportsDTMF = false
+    update.supportsHolding = false
+    return update
   }
 
   private func endUnanswered(uuid: UUID, at expiresAt: TimeInterval) {
@@ -550,10 +578,12 @@ final class CallKitController: NSObject {
     systemState[uuid] = .pending
 
     guard providerReady else {
-      pendingStartupActions.append { [weak self] in
-        self?.startOutgoingCall(
-          uuid: uuid, callId: callId, callerName: callerName, outcome: outcome)
-      }
+      pendingStartupActions.append((
+        run: { [weak self] in
+          self?.startOutgoingCall(
+            uuid: uuid, callId: callId, callerName: callerName, outcome: outcome)
+        },
+        cancel: { outcome(.unavailable) }))
       return
     }
 
@@ -567,9 +597,11 @@ final class CallKitController: NSObject {
         log("CXStartCallAction error: \(error.localizedDescription)")
         self?.forget(uuid: uuid)
         outcome(Self.bridgeCode(for: error))
-      } else {
-        self?.systemState[uuid] = .reported
+      } else if let self, callByUUID[uuid] != nil {
+        systemState[uuid] = .reported
         outcome(nil)
+      } else {
+        outcome(.unavailable)
       }
     }
   }
@@ -587,9 +619,11 @@ final class CallKitController: NSObject {
     bind(uuid: uuid, callId: callId)
 
     guard providerReady else {
-      pendingStartupActions.append { [weak self] in
-        self?.answerCall(uuid: uuid, callId: callId, outcome: outcome)
-      }
+      pendingStartupActions.append((
+        run: { [weak self] in
+          self?.answerCall(uuid: uuid, callId: callId, outcome: outcome)
+        },
+        cancel: { outcome(.unavailable) }))
       return
     }
 
@@ -597,9 +631,10 @@ final class CallKitController: NSObject {
     let action = CXAnswerCallAction(call: uuid)
     controller?.request(
       CXTransaction(action: action)
-    ) { error in
+    ) { [weak self] error in
       if let error {
         log("CXAnswerCallAction error: \(error.localizedDescription)")
+        self?.appRequestedActions.remove(uuid)
         outcome(Self.bridgeCode(for: error))
       } else {
         outcome(nil)
@@ -659,9 +694,7 @@ final class CallKitController: NSObject {
   private func expireAnswer(uuid: UUID) {
     provider?.reportCall(with: uuid, endedAt: nil, reason: .failed)
     forget(uuid: uuid)
-    let endAction = SystemCallAction.end(uuid: uuid.uuidString)
-    enqueue(endAction)
-    triggerToJS("callkit_event", data: endAction)
+    publish(.end(uuid: uuid.uuidString))
     NotificationCenter.default.post(name: Self.systemAnswerExpired, object: nil)
   }
 
@@ -761,10 +794,12 @@ final class CallKitController: NSObject {
     }
 
     guard providerReady else {
-      pendingStartupActions.append { [weak self] in
-        self?.endCall(
-          callId: callId, remoteEnded: remoteEnded, reason: reason, outcome: outcome)
-      }
+      pendingStartupActions.append((
+        run: { [weak self] in
+          self?.endCall(
+            callId: callId, remoteEnded: remoteEnded, reason: reason, outcome: outcome)
+        },
+        cancel: { outcome(nil) }))
       return
     }
 
@@ -813,9 +848,8 @@ final class CallKitController: NSObject {
       return
     }
 
-    // The mapping must outlive the request: `CXCallController.request` is
-    // async and the provider delegate reads it to tell this app-initiated end
-    // from a system-initiated one.
+    // CallKit runs this completion before it delivers the action, so the call
+    // is only forgotten once the delegate has performed the end.
     appRequestedActions.insert(uuid)
     let action = CXEndCallAction(call: uuid)
     controller?.request(
@@ -823,11 +857,11 @@ final class CallKitController: NSObject {
     ) { [weak self] error in
       if let error {
         log("CXEndCallAction error: \(error.localizedDescription)")
+        self?.forget(uuid: uuid)
         outcome(Self.bridgeCode(for: error))
       } else {
         outcome(nil)
       }
-      self?.forget(uuid: uuid)
     }
   }
 
@@ -847,11 +881,11 @@ final class CallKitController: NSObject {
     }
     let action = CXSetMutedCallAction(call: uuid, muted: muted)
     appInitiatedMuteActionIds.insert(action.uuid)
-    lastAppRequestedMute = muted
     controller?.request(
       CXTransaction(action: action)
-    ) { error in
+    ) { [weak self] error in
       if let error {
+        self?.appInitiatedMuteActionIds.remove(action.uuid)
         log("CXSetMutedCallAction error: \(error.localizedDescription)")
         outcome(Self.bridgeCode(for: error))
       } else {
@@ -879,7 +913,6 @@ final class CallKitController: NSObject {
   /// with a wired output attached, `overrideOutputAudioPort(.none)` lands on
   /// the wired port, so an earpiece entry would be a no-op.
   func getAudioRoutes(callId: String) -> [AudioRoute] {
-    guard !callKitDisabled else { return [] }
     let session = AVAudioSession.sharedInstance()
     let outputs = session.currentRoute.outputs
     let inputs = session.availableInputs ?? []
@@ -916,9 +949,13 @@ final class CallKitController: NSObject {
   /// selected through their HFP input, and the built-in mic has to be restored
   /// explicitly or that preference keeps the output on the headset.
   func setAudioRoute(callId: String, routeId: String) {
-    guard !callKitDisabled else { return }
-    // callId is unused aside from guard; the route change is session-wide.
+    // callId is unused; the route change is session-wide.
     let session = AVAudioSession.sharedInstance()
+    // LiveKit defaults to the speaker when it configures the session itself,
+    // which would override any other choice.
+    if !ownsAudioSession {
+      AudioManager.shared.audioSession.isSpeakerOutputPreferred = routeId == "speaker"
+    }
     switch routeId {
     case "speaker":
       preferInput(portType: .builtInMic)
@@ -1010,8 +1047,10 @@ final class CallKitController: NSObject {
 
   private var pendingActions: [SystemCallAction] = []
 
-  private func enqueue(_ action: SystemCallAction) {
+  /// The queue is what the host acts on; the event only tells it to drain.
+  private func publish(_ action: SystemCallAction) {
     pendingActions.append(action)
+    triggerToJS("callkit_event", data: action)
   }
 
   /// Returns all queued actions and clears the queue so JS can drain them.
@@ -1052,6 +1091,7 @@ final class CallKitController: NSObject {
     for (_, pending) in pendingAnswerActions { pending.action.fail() }
     for (_, pending) in pendingEndActions { pending.action.fail() }
     discardCallState()
+    pendingActions.removeAll()
   }
 
   /// Drops every piece of per-call bookkeeping without touching the provider.
@@ -1061,8 +1101,7 @@ final class CallKitController: NSObject {
     pendingAnswerActions.removeAll()
     pendingEndActions.removeAll()
     appInitiatedMuteActionIds.removeAll()
-    lastAppRequestedMute = nil
-    ignoreFirstUnmuteAfterRemoteAnswer = false
+    mutedCalls.removeAll()
     appRequestedActions.removeAll()
     answeredCalls.removeAll()
     for uuid in pendingCalls { settle(uuid) }
@@ -1071,8 +1110,10 @@ final class CallKitController: NSObject {
     endedCallIds.removeAll()
     incomingPayloads.removeAll()
     systemState.removeAll()
-    pendingActions.removeAll()
+    pendingActions.removeAll { $0.action != .end }
+    let startupActions = pendingStartupActions
     pendingStartupActions.removeAll()
+    for action in startupActions { action.cancel() }
   }
 
   // MARK: - PushKit (VoIP push notifications)
@@ -1159,6 +1200,21 @@ extension CallKitController: PKPushRegistryDelegate {
       return
     }
 
+    // CallKit rejects a UUID it already tracks without touching that call, so
+    // a repeated push is reported again rather than skipped.
+    if callByUUID[uuid] != nil {
+      log("Repeated VoIP push for a tracked call")
+      provider?.reportNewIncomingCall(with: uuid, update: Self.makeCallUpdate()) { _ in
+        completion()
+      }
+      return
+    }
+    if endedCallIds.contains(uuid.uuidString) {
+      log("VoIP push for a call that already ended")
+      reportImmediatelyEndedCall(uuid: uuid, reason: .remoteEnded) { completion() }
+      return
+    }
+
     let callerName = dict["caller_name"] as? String ?? "Caller"
 
     // Check expiration: if the push has an expires_at, check it.
@@ -1196,12 +1252,20 @@ extension CallKitController: CXProviderDelegate {
     // action is fulfilled or failed: their calls no longer exist, and every
     // queued startup action targets UUIDs the system has dropped.
     providerReady = false
-    setEngine(.none, reason: "CallKit provider reset")
+    sessionActivated = false
+    suspendEngineUntilActivation()
 
     // "Disconnecting communication channels, releasing network resources" is
     // the room itself, so it is torn down here rather than left running against
     // a call the system no longer knows about.
-    let liveCallIds = Set(callByUUID.values)
+    //
+    // A call CallKit has not accepted yet is not one of them: discarding its
+    // request lets it carry on without CallKit.
+    let liveCalls = callByUUID.filter { systemState[$0.key] == .reported }
+    let endActions = liveCalls.keys.map { uuid in
+      SystemCallAction.end(uuid: uuid.uuidString, roomId: incomingPayloads[uuid]?.roomId)
+    }
+    let liveCallIds = Set(liveCalls.values)
     discardCallState()
     Task { @MainActor [weak self] in
       for callId in liveCallIds {
@@ -1216,20 +1280,20 @@ extension CallKitController: CXProviderDelegate {
     //
     // Bounded because a replacement can be reset straight away (the simulator
     // does exactly that, having no telephony stack), and rebuilding on every
-    // reset would then spin forever. Past the cap CallKit simply stays
-    // unavailable and calls settle with `.unavailable`.
+    // reset would then spin forever. Past the cap calls run without CallKit
+    // until `refreshRegion` tries again.
     if providerRebuilds < Self.maxProviderRebuilds {
       providerRebuilds += 1
       provider.invalidate()
       self.provider = CXProvider(configuration: Self.makeProviderConfiguration())
-      self.provider?.setDelegate(self, queue: nil)
+      self.provider?.setDelegate(self, queue: .main)
       log("providerDidReset: state cleared, provider rebuilt (\(providerRebuilds))")
     } else {
-      log("providerDidReset: rebuild limit reached, CallKit stays unavailable")
+      stopCallKit()
+      log("providerDidReset: rebuild limit reached, continuing without CallKit")
     }
 
-    // Notify JS with an end event so it can clean up its state.
-    triggerToJS("callkit_event", data: .end(uuid: ""))
+    for action in endActions { publish(action) }
   }
 
   func providerDidBegin(_ provider: CXProvider) {
@@ -1240,7 +1304,7 @@ extension CallKitController: CXProviderDelegate {
     // Drain all pending startup actions queued before providerReady.
     let actions = pendingStartupActions
     pendingStartupActions.removeAll()
-    for action in actions { action() }
+    for action in actions { action.run() }
 
     do {
       try plugin?.trigger("providerReady", data: [:] as [String: String])
@@ -1262,7 +1326,7 @@ extension CallKitController: CXProviderDelegate {
     action.fulfill(withDateStarted: Date())
 
     // Report call update after fulfillment.
-    let callUpdate = CXCallUpdate()
+    let callUpdate = Self.makeCallUpdate()
     callUpdate.remoteHandle = action.handle
     callUpdate.hasVideo = action.isVideo
     callUpdate.localizedCallerName = action.contactIdentifier
@@ -1287,7 +1351,6 @@ extension CallKitController: CXProviderDelegate {
     // system-initiated answers defer until JS confirms room connection.
     if appRequestedActions.remove(uuid) != nil {
       // App-initiated: JS pre-answered via answerSystemCall.
-      ignoreFirstUnmuteAfterRemoteAnswer = true
       action.fulfill(withDateConnected: Date())
       settle(uuid)
       log("App-initiated answer fulfilled for \(uuid)")
@@ -1295,19 +1358,18 @@ extension CallKitController: CXProviderDelegate {
       // System-initiated: defer fulfillment, JS fulfills via fulfillAnswerCall.
       // The push payload rides along so a host resuming from a suspended
       // webview knows which room this UUID belongs to.
-      ignoreFirstUnmuteAfterRemoteAnswer = true
       pendingAnswerActions[uuid] = (action: action, enqueuedAt: .now())
       let payload = incomingPayloads[uuid]
       let answerAction = SystemCallAction.answer(
         uuid: uuid.uuidString, roomId: payload?.roomId, callerName: payload?.callerName,
         notificationEventId: payload?.notificationEventId, hasVideo: payload?.hasVideo)
-      enqueue(answerAction)
-      triggerToJS("callkit_event", data: answerAction)
+      publish(answerAction)
       // Safety timer: auto-fail if JS never responds within 30s.
       DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
         guard let self else { return }
-        if let pending = self.pendingAnswerActions.removeValue(forKey: uuid) {
-          pending.action.fail()
+        if self.pendingAnswerActions[uuid]?.action === action {
+          self.pendingAnswerActions.removeValue(forKey: uuid)
+          action.fail()
           self.expireAnswer(uuid: uuid)
           log("Auto-failed pending answer for \(uuid) after 30s timeout")
         }
@@ -1325,6 +1387,7 @@ extension CallKitController: CXProviderDelegate {
 
     if appRequestedActions.remove(uuid) != nil {
       // App-initiated: JS pre-ended via endSystemCall or a local/remote hangup.
+      forget(uuid: uuid)
       #if !targetEnvironment(simulator)
       action.fulfill(withDateEnded: Date())
       #endif
@@ -1340,9 +1403,11 @@ extension CallKitController: CXProviderDelegate {
       let endAction = SystemCallAction.end(
         uuid: uuid.uuidString, roomId: payload?.roomId,
         notificationEventId: answeredCalls.contains(uuid) ? nil : payload?.notificationEventId)
-      enqueue(endAction)
-      triggerToJS("callkit_event", data: endAction)
-      setEngine(.none, reason: "system-initiated end")
+      publish(endAction)
+      // Declining a second call must not silence the one in progress.
+      let otherCallOwnsAudio =
+        roomController?.snapshot().callId.map { $0 != endedCallId } ?? false
+      if !otherCallOwnsAudio { setEngine(.none, reason: "system-initiated end") }
       forget(uuid: uuid)
       Task { @MainActor [weak self] in
         if let endedCallId {
@@ -1361,24 +1426,11 @@ extension CallKitController: CXProviderDelegate {
     }
     let uuid = action.callUUID
 
-    // ignoreFirstUnmuteAfterRemoteAnswer: skip the first unmute arriving
-    // after a remote answer to suppress a transient system-UI echo.
-    if ignoreFirstUnmuteAfterRemoteAnswer, !action.isMuted {
-      ignoreFirstUnmuteAfterRemoteAnswer = false
-      action.fulfill()
-      log("Ignored first unmute after remote answer for \(uuid)")
-      return
-    }
-    ignoreFirstUnmuteAfterRemoteAnswer = false
-
     let isAppInitiated = appInitiatedMuteActionIds.remove(action.uuid) != nil
-    if isAppInitiated {
-      lastAppRequestedMute = action.isMuted
-    }
-    let isEcho = !isAppInitiated && lastAppRequestedMute == action.isMuted
+    let isEcho = mutedCalls.contains(uuid) == action.isMuted
+    if action.isMuted { mutedCalls.insert(uuid) } else { mutedCalls.remove(uuid) }
     if !isAppInitiated && !isEcho {
-      enqueue(.mute(uuid: uuid.uuidString, muted: action.isMuted))
-      triggerToJS("callkit_event", data: .mute(uuid: uuid.uuidString, muted: action.isMuted))
+      publish(.mute(uuid: uuid.uuidString, muted: action.isMuted))
     }
     action.fulfill()
     log("CXSetMutedCallAction fulfill: appInitiated=\(isAppInitiated) echo=\(isEcho) muted=\(action.isMuted)")
@@ -1438,6 +1490,7 @@ extension CallKitController: CXProviderDelegate {
     // system-managed window. The engine only starts once the category has
     // actually been applied: starting it against an unconfigured session
     // produces a broken route, and the next activation retries from scratch.
+    sessionActivated = true
     guard applyAudioSessionMode() else {
       log("CallKit audio session activated but not configured: engine stays suspended")
       return
@@ -1451,6 +1504,7 @@ extension CallKitController: CXProviderDelegate {
   func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
     guard !callKitDisabled, provider === self.provider else { return }
     // CallKit ended the audio window: suspend the LiveKit engine immediately.
+    sessionActivated = false
     setEngine(.none, reason: "CallKit deactivated the audio session")
     DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
     log("CallKit audio session deactivated, engine suspended, idle timer re-enabled")
