@@ -85,4 +85,13 @@ class NativeCallEncryptionStatesTest {
         states.clear()
         assertNull(states.wireFor("bob", sids))
     }
+
+    @Test
+    fun `unencrypted media outranks every cryptor state`() {
+        val states = NativeCallEncryptionStates()
+        states.record("@ada", "TR_1", E2EEState.INTERNAL_ERROR)
+        assertEquals("unencrypted", states.wireFor("@ada", listOf("TR_1"), unencrypted = true))
+        assertEquals("unencrypted", states.wireFor("@ada", emptyList(), unencrypted = true))
+        assertEquals("internal_error", states.wireFor("@ada", listOf("TR_1")))
+    }
 }

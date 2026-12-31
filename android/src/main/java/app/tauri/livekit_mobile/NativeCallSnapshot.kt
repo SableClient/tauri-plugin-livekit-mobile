@@ -104,8 +104,15 @@ internal fun mergeRemoteParticipants(
     return merged.values.sortedBy { it.identity }
 }
 
-internal fun deafenedSubscription(source: Track.Source, desired: Boolean, deafened: Boolean): Boolean? =
+/** The subscription to change to, or null to leave it alone. */
+internal fun subscriptionChange(
+    source: Track.Source,
+    desired: Boolean,
+    deafened: Boolean,
+    refused: Boolean,
+): Boolean? =
     when {
+        refused -> if (desired) false else null
         source != Track.Source.MICROPHONE && source != Track.Source.SCREEN_SHARE_AUDIO -> null
         desired != deafened -> null
         else -> !deafened

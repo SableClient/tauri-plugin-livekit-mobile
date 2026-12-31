@@ -40,6 +40,7 @@ import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import io.livekit.android.util.flow
 import java.util.concurrent.CountDownLatch
@@ -56,6 +57,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
+import livekit.LivekitModels
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import org.json.JSONObject
@@ -447,6 +449,7 @@ internal class NativeCallController(
                 }
 
                 publisherUrl = url
+                applySubscriptions()
                 transition {
                     copy(
                         connectionState = NativeCallWire.STATE_CONNECTED,
@@ -557,23 +560,31 @@ internal class NativeCallController(
             }
             if (snapshot.deafened != deafened) {
                 transition { copy(deafened = deafened) }
-                applyDeafened()
+                applySubscriptions()
                 emitSnapshotChanged()
             }
             invoke.resolve(snapshotJson())
         }
     }
 
-    private fun applyDeafened() {
+    private fun applySubscriptions() {
         val deafened = snapshot.deafened
         callRooms().flatMap { it.remoteParticipants.values }.forEach { participant ->
             participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()
                 .forEach { publication ->
-                    deafenedSubscription(publication.source, publication.isDesired, deafened)
-                        ?.let(publication::setSubscribed)
+                    subscriptionChange(
+                        publication.source,
+                        publication.isDesired,
+                        deafened,
+                        refused = isRefused(publication),
+                    )?.let(publication::setSubscribed)
                 }
         }
     }
+
+    /** An encrypted call never plays media the sender did not encrypt. */
+    private fun isRefused(publication: TrackPublication): Boolean =
+        e2ee != null && publication.encryptionType == LivekitModels.Encryption.Type.NONE
 
     private fun applyParticipantVolumes() {
         callRooms().flatMap { it.remoteParticipants.entries }.forEach { (identity, participant) ->
@@ -1186,7 +1197,7 @@ internal class NativeCallController(
                     return@launch
                 }
                 subscriber.connected = true
-                applyDeafened()
+                applySubscriptions()
                 applyParticipantVolumes()
                 refreshCallParticipants()
             }
@@ -1295,7 +1306,7 @@ internal class NativeCallController(
                 cameraEnabled = cameraActive,
             ).withCallParticipants()
         }
-        applyDeafened()
+        applySubscriptions()
         startCallForegroundService(preferMicrophone = microphoneActive, preferCamera = cameraActive)
         emitSnapshotChanged()
         return true
@@ -1492,7 +1503,7 @@ internal class NativeCallController(
                 failCall()
             }
             is RoomEvent.ParticipantConnected -> {
-                applyDeafened()
+                applySubscriptions()
                 transition { withCallParticipants() }
                 videoOverlay.reconcile(callRooms())
                 emitSnapshotChanged()
@@ -1508,7 +1519,7 @@ internal class NativeCallController(
             // reconciles on every remote track lifecycle event so it never
             // retains an unpublished/unsubscribed/replaced track.
             is RoomEvent.TrackPublished -> {
-                applyDeafened()
+                applySubscriptions()
                 applyRemoteProjectionIfChanged(event.participant)
                 videoOverlay.reconcile(callRooms())
                 localVideoOverlay.reconcile(room)
@@ -1530,7 +1541,7 @@ internal class NativeCallController(
             is RoomEvent.TrackUnmuted ->
                 applyRemoteProjectionIfChanged(event.participant)
             is RoomEvent.TrackSubscribed -> {
-                applyDeafened()
+                applySubscriptions()
                 applyParticipantVolumes()
                 applyRemoteProjectionIfChanged()
                 videoOverlay.reconcile(callRooms())
@@ -1621,7 +1632,11 @@ internal class NativeCallController(
                         participant.isSpeaking &&
                             participant.trackPublications.values.any { it.subscribed },
                     encryptionState =
-                        encryptionStates.wireFor(identity.value, participant.trackPublications.keys),
+                        encryptionStates.wireFor(
+                            identity.value,
+                            participant.trackPublications.keys,
+                            unencrypted = participant.trackPublications.values.any(::isRefused),
+                        ),
                 )
             }
             .sortedBy { it.identity }

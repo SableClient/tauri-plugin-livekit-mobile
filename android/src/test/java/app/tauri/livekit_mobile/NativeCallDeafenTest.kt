@@ -11,11 +11,11 @@ class NativeCallDeafenTest {
     fun `deafening unsubscribes microphone and screen share audio`() {
         assertEquals(
             false,
-            deafenedSubscription(Track.Source.MICROPHONE, desired = true, deafened = true),
+            subscriptionChange(Track.Source.MICROPHONE, desired = true, deafened = true, refused = false),
         )
         assertEquals(
             false,
-            deafenedSubscription(Track.Source.SCREEN_SHARE_AUDIO, desired = true, deafened = true),
+            subscriptionChange(Track.Source.SCREEN_SHARE_AUDIO, desired = true, deafened = true, refused = false),
         )
     }
 
@@ -23,25 +23,35 @@ class NativeCallDeafenTest {
     fun `undeafening subscribes them again`() {
         assertEquals(
             true,
-            deafenedSubscription(Track.Source.MICROPHONE, desired = false, deafened = false),
+            subscriptionChange(Track.Source.MICROPHONE, desired = false, deafened = false, refused = false),
         )
         assertEquals(
             true,
-            deafenedSubscription(Track.Source.SCREEN_SHARE_AUDIO, desired = false, deafened = false),
+            subscriptionChange(Track.Source.SCREEN_SHARE_AUDIO, desired = false, deafened = false, refused = false),
         )
     }
 
     @Test
     fun `a publication already in the wanted state is left alone`() {
-        assertNull(deafenedSubscription(Track.Source.MICROPHONE, desired = false, deafened = true))
-        assertNull(deafenedSubscription(Track.Source.MICROPHONE, desired = true, deafened = false))
+        assertNull(subscriptionChange(Track.Source.MICROPHONE, desired = false, deafened = true, refused = false))
+        assertNull(subscriptionChange(Track.Source.MICROPHONE, desired = true, deafened = false, refused = false))
     }
 
     @Test
     fun `video publications are never touched`() {
         for (source in listOf(Track.Source.CAMERA, Track.Source.SCREEN_SHARE, Track.Source.UNKNOWN)) {
-            assertNull(deafenedSubscription(source, desired = true, deafened = true))
-            assertNull(deafenedSubscription(source, desired = false, deafened = false))
+            assertNull(subscriptionChange(source, desired = true, deafened = true, refused = false))
+            assertNull(subscriptionChange(source, desired = false, deafened = false, refused = false))
+        }
+    }
+
+    @Test
+    fun `refused media is unsubscribed whatever its source and never comes back`() {
+        for (source in Track.Source.entries) {
+            for (deafened in listOf(true, false)) {
+                assertEquals(false, subscriptionChange(source, desired = true, deafened, refused = true))
+                assertNull(subscriptionChange(source, desired = false, deafened, refused = true))
+            }
         }
     }
 

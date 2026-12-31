@@ -182,6 +182,17 @@ internal class NativeCallEncryptionStates {
 
     fun clear() = states.clear()
 
-    fun wireFor(identity: String?, sids: Collection<String>): String? =
-        encryptionStateWire(states.filterKeys { it.first == identity && it.second in sids }.values)
+    /** [unencrypted] outranks every cryptor state: such media has no cryptor to report one. */
+    fun wireFor(
+        identity: String?,
+        sids: Collection<String>,
+        unencrypted: Boolean = false,
+    ): String? =
+        if (unencrypted) {
+            NativeCallWire.ENCRYPTION_UNENCRYPTED
+        } else {
+            encryptionStateWire(
+                states.filterKeys { it.first == identity && it.second in sids }.values,
+            )
+        }
 }

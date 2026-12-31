@@ -25,6 +25,7 @@ internal object NativeCallWire {
     const val ENCRYPTION_ENCRYPTION_FAILED = "encryption_failed"
     const val ENCRYPTION_DECRYPTION_FAILED = "decryption_failed"
     const val ENCRYPTION_INTERNAL_ERROR = "internal_error"
+    const val ENCRYPTION_UNENCRYPTED = "unencrypted"
 
     /** Bounded audio-route vocabulary mirrored from Telecom's endpoint types;
      * streaming and unknown endpoints have no wire value. */
