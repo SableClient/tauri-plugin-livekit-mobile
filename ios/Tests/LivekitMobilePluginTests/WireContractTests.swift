@@ -1122,6 +1122,8 @@ final class WireContractTests: XCTestCase {
     XCTAssertNil(try jsonObject(participant)["encryptionState"])
     participant.encryptionState = .decryptionFailed
     XCTAssertEqual(try jsonObject(participant)["encryptionState"] as? String, "decryption_failed")
+    participant.encryptionState = .unencrypted
+    XCTAssertEqual(try jsonObject(participant)["encryptionState"] as? String, "unencrypted")
   }
 
   func testDeafenedIsOnlyEncodedWhileTrue() throws {

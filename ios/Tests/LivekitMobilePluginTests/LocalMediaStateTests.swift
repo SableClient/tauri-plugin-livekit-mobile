@@ -1,3 +1,4 @@
+import LiveKit
 import XCTest
 
 @testable import tauri_plugin_livekit_mobile
@@ -65,5 +66,41 @@ final class LocalMediaStateTests: XCTestCase {
     XCTAssertFalse(media.publishes(.camera))
     media.set(.camera, true)
     XCTAssertTrue(media.publishes(.camera))
+  }
+
+  func testUnencryptedStreamsAreOnlyRefusedInEncryptedCalls() {
+    func subscribes(_ type: EncryptionType, encrypted: Bool, deafened: Bool = false) -> Bool {
+      RoomController.subscribes(
+        to: .audio, encryptionType: type, encrypted: encrypted, deafened: deafened)
+    }
+    XCTAssertFalse(subscribes(.none, encrypted: true))
+    XCTAssertTrue(subscribes(.gcm, encrypted: true))
+    XCTAssertTrue(subscribes(.none, encrypted: false))
+    XCTAssertFalse(subscribes(.gcm, encrypted: true, deafened: true))
+    XCTAssertTrue(
+      RoomController.subscribes(
+        to: .video, encryptionType: .gcm, encrypted: true, deafened: true))
+  }
+
+  func testUnencryptedOutranksEveryOtherEncryptionState() {
+    typealias Publication = (type: EncryptionType, state: BridgeEncryptionState?)
+    let publications: [Publication] = [(.gcm, .decryptionFailed), (.none, nil)]
+    XCTAssertEqual(
+      RoomController.encryptionState(ofPublications: publications, encrypted: true), .unencrypted)
+    XCTAssertEqual(
+      RoomController.encryptionState(ofPublications: publications, encrypted: false),
+      .decryptionFailed)
+    XCTAssertEqual(
+      RoomController.encryptionState(ofPublications: [(.gcm, .ok)], encrypted: true), .ok)
+  }
+
+  func testEncryptedCallsDoNotSubscribeAutomatically() throws {
+    let args = try JSONDecoder().decode(
+      ConnectArgs.self,
+      from: Data(
+        #"{"callId":"c","url":"wss://example.org","token":"t","microphoneEnabled":false}"#.utf8))
+    XCTAssertEqual(
+      RoomController.buildConnectOptions(from: args, encrypted: true)?.autoSubscribe, false)
+    XCTAssertNil(RoomController.buildConnectOptions(from: args, encrypted: false))
   }
 }

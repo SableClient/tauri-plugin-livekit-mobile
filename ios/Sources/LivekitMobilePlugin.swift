@@ -318,6 +318,7 @@ struct BridgeError: Encodable {
 
 enum BridgeEncryptionState: String, Encodable {
   case ok
+  case unencrypted
   case missingKey = "missing_key"
   case encryptionFailed = "encryption_failed"
   case decryptionFailed = "decryption_failed"

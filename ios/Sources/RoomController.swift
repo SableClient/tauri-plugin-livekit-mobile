@@ -337,7 +337,7 @@ final class RoomController: NSObject {
         display: Self.displayPixels))
     room = newRoom
 
-    connectOptions = Self.buildConnectOptions(from: args)
+    connectOptions = Self.buildConnectOptions(from: args, encrypted: keyProvider != nil)
 
     do {
       try await newRoom.connect(url: args.url, token: args.token,
@@ -640,7 +640,9 @@ final class RoomController: NSObject {
         for publication in participant.trackPublications.values
         where publication.source == .microphone || publication.source == .screenShareAudio {
           let screen = publication.source == .screenShareAudio
-          let volume = deafened ? 0 : screen
+          let silent =
+            deafened || Self.isUnencrypted(publication.encryptionType, encrypted: keyProvider != nil)
+          let volume = silent ? 0 : screen
             ? (screenShareVolumes[identity.stringValue] ?? 0)
             : (participantVolumes[identity.stringValue] ?? 1)
           (publication.track as? RemoteAudioTrack)?.volume = volume
@@ -663,19 +665,44 @@ final class RoomController: NSObject {
     invoke.resolve(snapshot())
   }
 
+  /// Encrypted calls connect without auto-subscription, so an unencrypted
+  /// stream is never requested, let alone played.
   private func applySubscriptions(in room: Room, force: Bool = false) {
-    guard deafened || force else { return }
+    guard keyProvider != nil || deafened || force else { return }
     let previous = subscriptionLane
     subscriptionLane = Task {
       await previous?.value
       for participant in room.remoteParticipants.values {
-        for case let publication as RemoteTrackPublication in participant.trackPublications.values
-        where publication.kind == .audio {
+        for case let publication as RemoteTrackPublication in participant.trackPublications.values {
           guard callRooms.contains(where: { $0 === room }) else { return }
-          try? await publication.set(subscribed: !deafened)
+          let encrypted = keyProvider != nil
+          guard encrypted || publication.kind == .audio else { continue }
+          try? await publication.set(
+            subscribed: Self.subscribes(
+              to: publication.kind, encryptionType: publication.encryptionType,
+              encrypted: encrypted, deafened: deafened))
         }
       }
     }
+  }
+
+  /// Silences a stream the server delivered although it was never requested.
+  private func stopUnencryptedTrack(of publication: RemoteTrackPublication) {
+    guard Self.isUnencrypted(publication.encryptionType, encrypted: keyProvider != nil),
+      let track = publication.track
+    else { return }
+    (track as? RemoteAudioTrack)?.volume = 0
+    Task { try? await track.stop() }
+  }
+
+  nonisolated static func isUnencrypted(_ type: EncryptionType, encrypted: Bool) -> Bool {
+    encrypted && type == .none
+  }
+
+  nonisolated static func subscribes(
+    to kind: Track.Kind, encryptionType: EncryptionType, encrypted: Bool, deafened: Bool
+  ) -> Bool {
+    !isUnencrypted(encryptionType, encrypted: encrypted) && !(deafened && kind == .audio)
   }
 
   func setCameraEnabled(
@@ -1194,11 +1221,9 @@ final class RoomController: NSObject {
   }
 
   /// Builds ``ConnectOptions`` from optional connect-args fields. Returns nil
-  /// when both `iceServers` and `reconnectAttempts` are absent: the
-  /// default-initialised ``ConnectOptions`` is equivalent and avoids an
-  /// allocation.
+  /// when every option keeps its default.
   nonisolated static func buildConnectOptions(
-    from args: ConnectArgs
+    from args: ConnectArgs, encrypted: Bool
   ) -> ConnectOptions? {
     let ice = args.iceServers?.compactMap { s -> IceServer? in
       let urls = s.urls.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -1209,14 +1234,15 @@ final class RoomController: NSObject {
     }
     let hasIce = ice.flatMap { !$0.isEmpty } ?? false
     let hasReconn = args.reconnectAttempts != nil
-    guard hasIce || hasReconn else { return nil }
+    guard hasIce || hasReconn || encrypted else { return nil }
 
     if let attempts = args.reconnectAttempts {
       return ConnectOptions(
+        autoSubscribe: !encrypted,
         reconnectAttempts: max(attempts, 0),
         iceServers: ice ?? [])
     }
-    return ConnectOptions(iceServers: ice ?? [])
+    return ConnectOptions(autoSubscribe: !encrypted, iceServers: ice ?? [])
   }
 
   // MARK: - Multi-server calls
@@ -2015,7 +2041,8 @@ final class RoomController: NSObject {
   /// remote-aware mute/subscription state. Sorted by identity so the snapshot
   /// is stable.
   nonisolated static func projectRemoteParticipants(
-    in room: Room, encryptionStates: [String: BridgeEncryptionState] = [:]
+    in room: Room, encryptionStates: [String: BridgeEncryptionState] = [:],
+    encrypted: Bool = false
   ) -> [BridgeRemoteParticipant] {
     room.remoteParticipants
       .map { identity, participant in
@@ -2066,7 +2093,8 @@ final class RoomController: NSObject {
           microphone: microphone,
           connectionQuality: Self.connectionQualityWire(participant.connectionQuality),
           speaking: participant.isSpeaking ? true : nil,
-          encryptionState: Self.encryptionState(of: participant, in: encryptionStates))
+          encryptionState: Self.encryptionState(
+            of: participant, in: encryptionStates, encrypted: encrypted))
       }
       .sorted { $0.identity < $1.identity }
   }
@@ -2403,6 +2431,7 @@ extension RoomController: RoomDelegate {
     didSubscribeTrack publication: RemoteTrackPublication
   ) {
     Task { @MainActor [weak self] in
+      self?.stopUnencryptedTrack(of: publication)
       self?.applySubscriptions(in: room)
       self?.applyParticipantVolumes()
       self?.updateRemoteParticipants(from: room)
@@ -2442,11 +2471,25 @@ extension RoomController: RoomDelegate {
   }
 
   nonisolated static func encryptionState(
-    of participant: Participant, in states: [String: BridgeEncryptionState]
+    of participant: Participant, in states: [String: BridgeEncryptionState],
+    encrypted: Bool = false
   ) -> BridgeEncryptionState? {
-    let published = participant.trackPublications.keys.map(\.stringValue).sorted()
-      .compactMap { states[$0] }
-    return published.first { $0 != .ok } ?? published.first
+    encryptionState(
+      ofPublications: participant.trackPublications.values
+        .sorted { $0.sid.stringValue < $1.sid.stringValue }
+        .map { (type: $0.encryptionType, state: states[$0.sid.stringValue]) },
+      encrypted: encrypted)
+  }
+
+  nonisolated static func encryptionState(
+    ofPublications publications: [(type: EncryptionType, state: BridgeEncryptionState?)],
+    encrypted: Bool
+  ) -> BridgeEncryptionState? {
+    if publications.contains(where: { isUnencrypted($0.type, encrypted: encrypted) }) {
+      return .unencrypted
+    }
+    let known = publications.compactMap(\.state)
+    return known.first { $0 != .ok } ?? known.first
   }
 
   @objc nonisolated func room(
@@ -2616,7 +2659,7 @@ extension RoomController: RoomDelegate {
     var merged: [String: BridgeRemoteParticipant] = [:]
     for room in callRooms {
       for participant in Self.projectRemoteParticipants(
-        in: room, encryptionStates: encryptionStates)
+        in: room, encryptionStates: encryptionStates, encrypted: keyProvider != nil)
       {
         if let seen = merged[participant.identity], seen.publishes || !participant.publishes {
           continue
