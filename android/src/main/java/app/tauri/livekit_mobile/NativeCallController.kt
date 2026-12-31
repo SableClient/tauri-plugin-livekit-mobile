@@ -628,9 +628,13 @@ internal class NativeCallController(
         }
     }
 
-    fun presentIncomingCall(callId: String, callerName: String): Boolean {
+    fun presentIncomingCall(
+        callId: String,
+        callerName: String,
+        ringTimeoutMs: Long = LivekitMobileForegroundService.DEFAULT_RING_TIMEOUT_MS,
+    ): Boolean {
         if (snapshot.isActive) return false
-        if (!LivekitMobileForegroundService.postIncomingCall(appContext, callId, callerName)) {
+        if (!LivekitMobileForegroundService.postIncomingCall(appContext, callId, callerName, ringTimeoutMs)) {
             return false
         }
         scope.launch {

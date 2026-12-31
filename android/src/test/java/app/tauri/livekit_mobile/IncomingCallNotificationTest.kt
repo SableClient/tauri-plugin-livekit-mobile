@@ -38,6 +38,12 @@ class IncomingCallNotificationTest {
     }
 
     @Test
+    fun incomingCallNotificationLastsAsLongAsTheRing() {
+        assertTrue(LivekitMobileForegroundService.postIncomingCall(context, "call", "Ada", 90_000L))
+        assertEquals(90_000L, manager.activeNotifications.single().notification.timeoutAfter)
+    }
+
+    @Test
     fun answeringStopsOnlyTheMatchingRing() {
         assertTrue(LivekitMobileForegroundService.postIncomingCall(context, "call", "Ada"))
         LivekitMobileForegroundService.markIncomingCallAnswered(context, "other")

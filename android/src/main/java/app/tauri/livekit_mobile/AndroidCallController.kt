@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -44,6 +45,7 @@ internal class AndroidCallController(
     private val plugin: Plugin,
     private val onSystemDisconnect: (String) -> Unit = {},
     private val onSystemSetInactive: () -> Unit = {},
+    private val onRingExpired: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -53,6 +55,9 @@ internal class AndroidCallController(
 
         @Volatile
         var control: CallControlScope? = null
+
+        @Volatile
+        var ringExpiry: Job? = null
 
         /** Completes once addCall either handed back a control scope or gave up,
          * so callers can wait instead of racing the scope into existence. */
@@ -98,13 +103,25 @@ internal class AndroidCallController(
      * Shows an incoming call on the system UI (lock screen, notification).
      * The caller MUST post a foreground notification within 5s.
      */
-    fun reportIncomingCall(callId: String, callerName: String, onResult: (Boolean) -> Unit = {}) {
+    fun reportIncomingCall(
+        callId: String,
+        callerName: String,
+        ringTimeoutMs: Long,
+        onResult: (Boolean) -> Unit = {},
+    ) {
         val manager = telecomManager()
         if (manager == null) {
             onResult(false)
             return
         }
-        addCall(manager, callId, callerName, CallAttributesCompat.DIRECTION_INCOMING, onResult)
+        addCall(
+            manager,
+            callId,
+            callerName,
+            CallAttributesCompat.DIRECTION_INCOMING,
+            onResult,
+            ringTimeoutMs,
+        )
     }
 
     /** Starts an outgoing call in the system UI. */
@@ -119,6 +136,7 @@ internal class AndroidCallController(
 
     /** Answers a pending incoming call from the app side (JS initiated). */
     fun answerCall(callId: String, onResult: (Boolean) -> Unit) {
+        activeCalls[callId]?.ringExpiry?.cancel()
         scope.launch {
             val control = awaitControl(callId)
             if (control == null) {
@@ -164,13 +182,18 @@ internal class AndroidCallController(
     }
 
     /** Ends a call: both local hangup and remote-end path. */
-    fun endCall(callId: String, onResult: (Boolean) -> Unit = {}) {
+    fun endCall(
+        callId: String,
+        cause: Int = DisconnectCause.LOCAL,
+        onResult: (Boolean) -> Unit = {},
+    ) {
         val active = activeCalls.remove(callId)
         if (active == null) {
             // Nothing registered under this id; ending it is already true.
             onResult(true)
             return
         }
+        active.ringExpiry?.cancel()
         val control = active.control
         if (control == null) {
             // Still waiting on Telecom to hand us a control scope: cancelling
@@ -180,7 +203,7 @@ internal class AndroidCallController(
             return
         }
         scope.launch {
-            onResult(transact { control.disconnect(DisconnectCause(DisconnectCause.LOCAL)) })
+            onResult(transact { control.disconnect(DisconnectCause(cause)) })
         }
     }
 
@@ -191,6 +214,7 @@ internal class AndroidCallController(
         callerName: String,
         direction: Int,
         onResult: (Boolean) -> Unit,
+        ringTimeoutMs: Long? = null,
     ) {
         if (activeCalls.containsKey(callId)) {
             onResult(true)
@@ -198,6 +222,13 @@ internal class AndroidCallController(
         }
         val active = ActiveCall()
         activeCalls[callId] = active
+        if (ringTimeoutMs != null) {
+            active.ringExpiry = scope.launch {
+                delay(ringTimeoutMs)
+                endCall(callId, DisconnectCause.MISSED)
+                onRingExpired(callId)
+            }
+        }
         val attributes = CallAttributesCompat(
             displayName = callerName,
             // API 26/27 require a sip: address; callId keeps the caller's
@@ -219,7 +250,10 @@ internal class AndroidCallController(
             try {
                 manager.addCall(
                     attributes,
-                    onAnswer = { enqueue(SystemCallAction.answer(callId)) },
+                    onAnswer = {
+                        active.ringExpiry?.cancel()
+                        enqueue(SystemCallAction.answer(callId))
+                    },
                     onDisconnect = {
                         // Telecom gives the app 5s to act on this, and JS may be
                         // suspended, so tear the call down here and queue the
@@ -250,6 +284,7 @@ internal class AndroidCallController(
                 // Telecom refused or dropped the call (permission, call limit,
                 // registration timeout); the null control scope reports it.
             } finally {
+                active.ringExpiry?.cancel()
                 active.settled.complete(Unit)
                 activeCalls.remove(callId, active)
             }

@@ -263,6 +263,7 @@ class LivekitMobileForegroundService : Service() {
         private const val CHANNEL_ID_ONGOING = "livekit_mobile_ongoing"
         private const val CHANNEL_ID_INCOMING = "livekit_mobile_incoming.v2"
         private const val NOTIFICATION_ID = 1396
+        internal const val DEFAULT_RING_TIMEOUT_MS = 30_000L
 
         internal fun createNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -311,12 +312,20 @@ class LivekitMobileForegroundService : Service() {
             )
         }
 
-        internal fun postIncomingCall(context: Context, callId: String, callerName: String): Boolean {
+        internal fun postIncomingCall(
+            context: Context,
+            callId: String,
+            callerName: String,
+            ringTimeoutMs: Long = DEFAULT_RING_TIMEOUT_MS,
+        ): Boolean {
             createNotificationChannels(context)
             val manager = NotificationManagerCompat.from(context)
             if (!manager.areNotificationsEnabled()) return false
             return try {
-                manager.notify(NOTIFICATION_ID, buildIncomingCallNotification(context, callerName, callId))
+                manager.notify(
+                    NOTIFICATION_ID,
+                    buildIncomingCallNotification(context, callerName, callId, ringTimeoutMs),
+                )
                 true
             } catch (_: SecurityException) {
                 false
@@ -398,6 +407,7 @@ class LivekitMobileForegroundService : Service() {
             context: Context,
             callerName: String,
             callId: String,
+            ringTimeoutMs: Long = DEFAULT_RING_TIMEOUT_MS,
         ): Notification {
             val appInfo = context.applicationInfo
             val appLabel = appInfo.loadLabel(context.packageManager).toString()
@@ -444,7 +454,7 @@ class LivekitMobileForegroundService : Service() {
                     .setFullScreenIntent(buildFullScreenIntent(context, callId, callerName), true)
             }
             // JS timers may be suspended while the app is in the background.
-            builder.setTimeoutAfter(30_000L)
+            builder.setTimeoutAfter(ringTimeoutMs)
             builder.addExtras(Bundle().apply { putString(EXTRA_CALL_ID, callId) })
             buildContentIntent(context)?.let(builder::setContentIntent)
             return builder.build().apply {

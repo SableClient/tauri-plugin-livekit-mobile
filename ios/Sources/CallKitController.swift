@@ -418,7 +418,7 @@ final class CallKitController: NSObject {
   /// completion handler and the JS invoke both hang off it.
   func reportIncomingCall(
     uuid: UUID, callerName: String, roomId: String? = nil, hasVideo: Bool = false,
-    notificationEventId: String? = nil,
+    notificationEventId: String? = nil, expiresAt: TimeInterval? = nil,
     outcome: @escaping (BridgeFailureCode?) -> Void = { _ in }
   ) {
     guard !callKitDisabled else {
@@ -496,6 +496,16 @@ final class CallKitController: NSObject {
         return
       }
       systemState[uuid] = .reported
+      if let expiresAt { endUnanswered(uuid: uuid, at: expiresAt) }
+    }
+  }
+
+  private func endUnanswered(uuid: UUID, at expiresAt: TimeInterval) {
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + max(0, expiresAt - Date().timeIntervalSince1970)
+    ) { [weak self] in
+      guard let self, incomingPayloads[uuid] != nil, !answeredCalls.contains(uuid) else { return }
+      endCall(callId: uuid.uuidString, remoteEnded: true, reason: .unanswered)
     }
   }
 
@@ -1159,23 +1169,12 @@ extension CallKitController: PKPushRegistryDelegate {
     }
 
     log("VoIP push received for room \(roomId)")
-    let expiresAt = dict["expires_at"] as? TimeInterval
     reportIncomingCall(
       uuid: uuid, callerName: callerName, roomId: roomId,
       hasVideo: dict["has_video"] as? Bool ?? false,
-      notificationEventId: dict["notification_event_id"] as? String
-    ) { [weak self] error in
-      completion()
-      guard error == nil, let expiresAt else { return }
-      DispatchQueue.main.asyncAfter(
-        deadline: .now() + max(0, expiresAt - Date().timeIntervalSince1970)
-      ) {
-        guard let self, self.incomingPayloads[uuid] != nil,
-          !self.answeredCalls.contains(uuid)
-        else { return }
-        self.endCall(callId: uuid.uuidString, remoteEnded: true, reason: .unanswered)
-      }
-    }
+      notificationEventId: dict["notification_event_id"] as? String,
+      expiresAt: dict["expires_at"] as? TimeInterval
+    ) { _ in completion() }
   }
 }
 

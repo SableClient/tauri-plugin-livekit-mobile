@@ -190,6 +190,7 @@ export type ReportIncomingCallRequest = {
   callerName: string;
   hasVideo?: boolean;
   roomId?: string;
+  expiresAtMs?: number;
 };
 
 export type EndSystemCallRequest = {

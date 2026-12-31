@@ -688,6 +688,8 @@ pub struct ReportIncomingCallRequest {
     pub has_video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1917,12 +1919,14 @@ mod tests {
             "callerName": "Bob",
             "hasVideo": true,
             "roomId": "!room:example.org",
+            "expiresAtMs": 1_798_675_200_000_u64,
         }))
         .unwrap();
         assert!(request.has_video);
+        assert_eq!(request.expires_at_ms, Some(1_798_675_200_000));
         assert_eq!(request.room_id.as_deref(), Some("!room:example.org"));
 
-        // Both hints are optional, and absent ones stay off the wire.
+        // The hints are optional, and absent ones stay off the wire.
         let minimal: ReportIncomingCallRequest = serde_json::from_value(serde_json::json!({
             "callId": "!room:example.org",
             "uuid": "3F2504E0-4F89-11D3-9A0C-0305E82C3301",
@@ -1931,6 +1935,7 @@ mod tests {
         .unwrap();
         assert!(!minimal.has_video);
         assert_eq!(minimal.room_id, None);
+        assert_eq!(minimal.expires_at_ms, None);
         assert_eq!(
             wire(minimal),
             serde_json::json!({

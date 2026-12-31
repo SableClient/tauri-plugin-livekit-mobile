@@ -224,6 +224,7 @@ internal class ReportIncomingCallArgs {
     var callerName: String = ""
     var hasVideo: Boolean = false
     var roomId: String? = null
+    var expiresAtMs: Long? = null
 }
 
 @InvokeArg
@@ -323,6 +324,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             controller.dismissCallPresentation(callId)
         },
         onSystemSetInactive = { controller.muteForSystemInactive() },
+        onRingExpired = { callId -> controller.dismissCallPresentation(callId) },
     )
 
     /**
@@ -857,11 +859,14 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         val callerName = args.callerName.ifBlank { args.callId }
-        if (!controller.presentIncomingCall(args.callId, callerName)) {
+        val ringTimeoutMs = args.expiresAtMs
+            ?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
+            ?: LivekitMobileForegroundService.DEFAULT_RING_TIMEOUT_MS
+        if (!controller.presentIncomingCall(args.callId, callerName, ringTimeoutMs)) {
             rejectUnavailable(invoke)
             return
         }
-        callController.reportIncomingCall(args.callId, callerName) { added ->
+        callController.reportIncomingCall(args.callId, callerName, ringTimeoutMs) { added ->
             if (!added) controller.dismissCallPresentation(args.callId)
             settle(invoke, added)
         }
