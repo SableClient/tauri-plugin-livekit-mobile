@@ -2,6 +2,9 @@ import AVFoundation
 import AVKit
 import Combine
 import LiveKit
+#if canImport(ScreenCaptureKit)
+import ScreenCaptureKit
+#endif
 import Tauri
 import UIKit
 import WebKit
@@ -128,6 +131,7 @@ final class RoomController: NSObject {
   private var backendLane: Task<Void, Never>?
   private var subscriptionLane: Task<Void, Never>?
   private var screenShareAudioRequested = false
+  private var pendingScreenShare: LocalVideoTrack?
   private var attempt: UInt64 = 0
 
   // MARK: Remote video overlay state
@@ -328,6 +332,8 @@ final class RoomController: NSObject {
     // Frame-only E2EE via the legacy options: the newer EncryptionOptions
     // also encrypts data channels, which the web peers do not support.
     let e2eeOptions = keyProvider.map { E2EEOptions(keyProvider: $0) }
+    microphoneGainProcessor.gate = keyProvider == nil ? nil : EncryptionGate()
+    installMicrophoneProcessor()
     let newRoom = Room(
       delegate: self,
       roomOptions: Self.makeRoomOptions(
@@ -619,7 +625,13 @@ final class RoomController: NSObject {
 
   private func applyMicrophoneGain(_ gain: Float) {
     microphoneGainProcessor.gain = gain
-    AudioManager.shared.capturePostProcessingDelegate = gain == 1 ? nil : microphoneGainProcessor
+    installMicrophoneProcessor()
+  }
+
+  private func installMicrophoneProcessor() {
+    let processor = microphoneGainProcessor.isNeeded ? microphoneGainProcessor : nil
+    guard AudioManager.shared.capturePostProcessingDelegate !== processor else { return }
+    AudioManager.shared.capturePostProcessingDelegate = processor
   }
 
   private func applyParticipantVolumes() {
@@ -881,7 +893,10 @@ final class RoomController: NSObject {
     var failure: Error?
     if let room {
       do {
-        if !enabled { _ = try? await room.localParticipant.setScreenShare(enabled: false) }
+        if !enabled {
+          cancelPendingScreenShare()
+          _ = try? await room.localParticipant.setScreenShare(enabled: false)
+        }
         try await settle(.screenShare, in: room)
       } catch {
         failure = error
@@ -938,12 +953,19 @@ final class RoomController: NSObject {
     let track = await LocalVideoTrack.createBroadcastScreenCapturerTrack(
       options: Self.screenShareCaptureOptions(
         video?.screen, display: Self.displayPixels, appAudio: screenShareAudioRequested))
+    try await publish(track, encoding: video?.screen, in: room)
+  }
+
+  private func publish(
+    _ track: LocalVideoTrack, encoding: BridgeVideoEncoding?, in room: Room
+  ) async throws {
+    if room.e2eeManager != nil { EncryptedVideoProcessor.attach(to: track.capturer) }
     do {
       try await room.localParticipant.publish(
-        videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: true))
+        videoTrack: track, options: Self.videoPublishOptions(encoding, codec: true))
     } catch let error as LiveKitError where error.type == .codecNotSupported {
       try await room.localParticipant.publish(
-        videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: false))
+        videoTrack: track, options: Self.videoPublishOptions(encoding, codec: false))
     }
   }
 
@@ -1184,6 +1206,13 @@ final class RoomController: NSObject {
 
   private func publishVideo(_ source: Track.Source, in room: Room) async throws {
     let encoding = source == .camera ? video?.camera : video?.screen
+    guard room.e2eeManager == nil else {
+      guard let track = await makeVideoTrack(source, encoding: encoding) else { return }
+      if source == .screenShareVideo { pendingScreenShare = track }
+      defer { if pendingScreenShare === track { pendingScreenShare = nil } }
+      try await publish(track, encoding: encoding, in: room)
+      return
+    }
     let capture: CaptureOptions =
       source == .camera
       ? Self.cameraCaptureOptions(encoding)
@@ -1198,6 +1227,37 @@ final class RoomController: NSObject {
         source: source, enabled: true, captureOptions: capture,
         publishOptions: Self.videoPublishOptions(encoding, codec: false))
     }
+  }
+
+  private func makeVideoTrack(
+    _ source: Track.Source, encoding: BridgeVideoEncoding?
+  ) async -> LocalVideoTrack? {
+    guard source == .screenShareVideo else {
+      return await LocalVideoTrack.createCameraTrack(options: Self.cameraCaptureOptions(encoding))
+    }
+    let options = Self.screenShareCaptureOptions(
+      encoding, display: Self.displayPixels, appAudio: screenShareAudioRequested)
+    #if canImport(ScreenCaptureKit) && !targetEnvironment(macCatalyst)
+    if #available(iOS 27.0, *), SCContentSharingPicker.shared.isAvailable {
+      return await LocalVideoTrack.createIOSScreenShareTrack(options: options)
+    }
+    #endif
+    guard Self.broadcastExtensionInstalled else {
+      return await LocalVideoTrack.createInAppScreenShareTrack(options: options)
+    }
+    guard BroadcastManager.shared.isBroadcasting else {
+      BroadcastManager.shared.requestActivation()
+      return nil
+    }
+    return await LocalVideoTrack.createBroadcastScreenCapturerTrack(options: options)
+  }
+
+  private func cancelPendingScreenShare() {
+    #if canImport(ScreenCaptureKit) && !targetEnvironment(macCatalyst)
+    if #available(iOS 27.0, *), let capturer = pendingScreenShare?.capturer as? IOSScreenCapturer {
+      capturer.contentSharingPicker(.shared, didCancelFor: nil)
+    }
+    #endif
   }
 
   /// Builds ``ConnectOptions`` from optional connect-args fields. Returns nil
@@ -2426,6 +2486,18 @@ extension RoomController: RoomDelegate {
     _ room: Room, trackPublication: TrackPublication, didUpdateE2EEState state: E2EEState
   ) {
     let sid = trackPublication.sid.stringValue
+    if let publication = trackPublication as? LocalTrackPublication {
+      let gate =
+        switch publication.track {
+        case let track as LocalVideoTrack:
+          (track.capturer.processor as? EncryptedVideoProcessor)?.gate
+        default: microphoneGainProcessor.gate
+        }
+      gate?.update(state) { [weak publication, weak participant = room.localParticipant] in
+        guard let publication else { return false }
+        return participant?.trackPublications[publication.sid] === publication
+      }
+    }
     Task { @MainActor [weak self] in
       guard let self, callRooms.contains(where: { $0 === room }) else { return }
       encryptionStates[sid] = Self.encryptionState(state)
@@ -2812,16 +2884,26 @@ private func logRoom(_ message: String) {
 final class MicrophoneGainProcessor: NSObject, AudioCustomProcessingDelegate, @unchecked Sendable {
   private let lock = NSLock()
   private var value: Float = 1
+  private var encryptionGate: EncryptionGate?
 
   var gain: Float {
     get { lock.withLock { value } }
     set { lock.withLock { value = newValue } }
   }
 
+  var gate: EncryptionGate? {
+    get { lock.withLock { encryptionGate } }
+    set { lock.withLock { encryptionGate = newValue } }
+  }
+
+  var isNeeded: Bool { gain != 1 || gate != nil }
+
+  var appliedGain: Float { gate?.isOpen == false ? 0 : gain }
+
   func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {}
 
   func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
-    let gain = gain
+    let gain = appliedGain
     guard gain != 1 else { return }
     for channel in 0..<audioBuffer.channels {
       Self.apply(gain, to: audioBuffer.rawBuffer(forChannel: channel), count: audioBuffer.frames)
