@@ -1,9 +1,5 @@
 package app.tauri.livekit_mobile
 
-/**
- * The one incoming call that may ring at a time, from its report until its call
- * ends. Reports arrive on the main thread, everything else on the bridge thread.
- */
 internal class NativeCallRing {
     var callId: String? = null
         @Synchronized get
@@ -13,7 +9,6 @@ internal class NativeCallRing {
         @Synchronized get
         private set
 
-    /** False while another call rings. */
     @Synchronized
     fun claim(callId: String): Boolean {
         if (this.callId == null) this.callId = callId

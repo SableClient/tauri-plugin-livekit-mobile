@@ -39,7 +39,6 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Needs `livekit-server --dev`; pass its address as the `livekitUrl` argument. */
 @RunWith(AndroidJUnit4::class)
 class CallServerInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -57,7 +56,6 @@ class CallServerInstrumentedTest {
         for (permission in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)) {
             instrumentation.uiAutomation.grantRuntimePermission(context.packageName, permission)
         }
-        // Loads WebRTC, which the key providers of the peers need.
         LiveKit.create(context).release()
         controller = NativeCallController(context, hasMicrophonePermission = { true })
     }

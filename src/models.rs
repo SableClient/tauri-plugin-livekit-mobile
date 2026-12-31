@@ -254,7 +254,6 @@ pub enum NativeCallEncryptionState {
     MissingKey,
     EncryptionFailed,
     DecryptionFailed,
-    /// The participant publishes media in clear in an encrypted call.
     Unencrypted,
     #[serde(other)]
     InternalError,
@@ -692,7 +691,6 @@ pub struct ReportIncomingCallRequest {
     pub room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
-    /// Carried on the call's system actions, like the VoIP push payload does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_event_id: Option<String>,
 }
@@ -1934,7 +1932,6 @@ mod tests {
         assert_eq!(request.expires_at_ms, Some(1_798_675_200_000));
         assert_eq!(request.room_id.as_deref(), Some("!room:example.org"));
 
-        // The hints are optional, and absent ones stay off the wire.
         let minimal: ReportIncomingCallRequest = serde_json::from_value(serde_json::json!({
             "callId": "!room:example.org",
             "uuid": "3F2504E0-4F89-11D3-9A0C-0305E82C3301",

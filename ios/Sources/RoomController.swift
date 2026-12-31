@@ -266,8 +266,6 @@ final class RoomController: NSObject {
       args.microphoneEnabled && callKitController?.isMuted(callId: args.callId) != true)
     applyMicrophoneVolume()
 
-    // Installed before any suspension point so key, media and disconnect
-    // commands address this call for the entire connecting phase.
     keyIndexes = Dictionary(
       keyMaterial.map { ($0.identity, $0.keyIndex) }, uniquingKeysWith: { _, last in last })
     if !keyMaterial.isEmpty {
@@ -380,8 +378,6 @@ final class RoomController: NSObject {
       emitSnapshotChanged()
     }
 
-    // Partial success: a microphone that cannot be published leaves the room
-    // alive with the mic off and a bounded error.
     await settleMicrophone(
       in: newRoom, reportsToSystem: !media.requested.contains(.microphone))
     guard attemptId == attempt, room === newRoom else {
@@ -425,8 +421,6 @@ final class RoomController: NSObject {
     }
   }
 
-  /// The system call UI already shows the new state, so only a refused unmute
-  /// is reported back to it.
   func setMutedBySystem(callId requestedCallId: String, muted: Bool) {
     guard callId == requestedCallId, Self.acceptsMediaToggle(connectionState) else { return }
     if muted {
@@ -470,8 +464,6 @@ final class RoomController: NSObject {
     return await settleMicrophone(in: room, reportsToSystem: reportsToSystem)
   }
 
-  /// The mixer silences the microphone at once, whatever the track is doing;
-  /// the track's own mute state follows for the other participants.
   private func applyMicrophoneVolume() {
     AudioManager.shared.mixer.micVolume = media.microphoneVolume
   }
@@ -505,9 +497,6 @@ final class RoomController: NSObject {
     return failure
   }
 
-  /// Applies the latest request for `kind`. One operation per kind runs at a
-  /// time and each reads the wanted state when it starts, so the last request
-  /// always decides.
   private func settle(_ kind: LocalMedia, in room: Room) async throws {
     let previous = mediaLanes[kind]
     let lane = Task { @MainActor in
@@ -540,7 +529,6 @@ final class RoomController: NSObject {
     }
   }
 
-  /// Applies what could not be applied while the room was not connected.
   private func settleAfterConnecting(in room: Room) async {
     var failed = false
     for kind in media.takeUnsettled() {
@@ -665,8 +653,6 @@ final class RoomController: NSObject {
     invoke.resolve(snapshot())
   }
 
-  /// Encrypted calls connect without auto-subscription, so an unencrypted
-  /// stream is never requested, let alone played.
   private func applySubscriptions(in room: Room, force: Bool = false) {
     guard keyProvider != nil || deafened || force else { return }
     let previous = subscriptionLane
@@ -686,7 +672,6 @@ final class RoomController: NSObject {
     }
   }
 
-  /// Silences a stream the server delivered although it was never requested.
   private func stopUnencryptedTrack(of publication: RemoteTrackPublication) {
     guard Self.isUnencrypted(publication.encryptionType, encrypted: keyProvider != nil),
       let track = publication.track
@@ -800,7 +785,6 @@ final class RoomController: NSObject {
       }
       try await publishVideo(.camera, in: room)
     }
-    // The capturer reconfigures its session on every start.
     Self.enableMultitaskingCameraAccess(in: room)
   }
 
@@ -897,8 +881,6 @@ final class RoomController: NSObject {
     var failure: Error?
     if let room {
       do {
-        // The SDK cancels its pending content picker here, which would
-        // otherwise hold the lane until the user answers it.
         if !enabled { _ = try? await room.localParticipant.setScreenShare(enabled: false) }
         try await settle(.screenShare, in: room)
       } catch {
@@ -929,8 +911,6 @@ final class RoomController: NSObject {
     invoke.resolve(snapshot())
   }
 
-  /// The system starts and stops a broadcast on its own, so its state is the
-  /// request.
   private func handleBroadcast(_ isBroadcasting: Bool) async {
     guard Self.acceptsMediaToggle(connectionState) else { return }
     let request = media.beginRequest(.screenShare)
@@ -1791,8 +1771,6 @@ final class RoomController: NSObject {
     view.isHidden = !localClipVisible
   }
 
-  /// Clears everything that belongs to one call. The microphone volume drops to
-  /// zero with it, so nothing is captured while the room is still closing.
   private func resetCallState() {
     pipEnabled = false
     microphoneEnabled = false
@@ -2232,9 +2210,6 @@ final class RoomController: NSObject {
     publishLocalVideoState(in: room)
   }
 
-  /// Turns the camera back on after an interruption, unless the user turned it
-  /// off meanwhile. A full reconnect drops a muted track, so the camera is
-  /// published again when its publication is gone.
   private func restoreCameraAfterInterruption() async {
     guard media.cameraInterrupted, let room else { return }
     media.cameraInterrupted = false

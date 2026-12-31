@@ -13,7 +13,6 @@ internal class RemoteVideoOverlays(
 
     private val tiles = LinkedHashMap<String, RemoteVideoOverlay>()
 
-    /** Main thread only, like [fullWindow]. */
     private var takeover: RemoteVideoOverlay? = null
 
     private var fullWindow = false
@@ -64,13 +63,11 @@ internal class RemoteVideoOverlays(
         updateTakeover()
     }
 
-    /** Main thread only. */
     fun setFullWindow(enabled: Boolean) {
         fullWindow = enabled
         updateTakeover()
     }
 
-    /** Keeps the takeover on a tile that has video for as long as it lasts. */
     private fun updateTakeover() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post(::updateTakeover)
@@ -92,7 +89,6 @@ internal class RemoteVideoOverlays(
     private fun all(): List<RemoteVideoOverlay> = synchronized(tiles) { tiles.values.toList() }
 }
 
-/** A tile that still has video keeps the window; a screen share goes first. */
 internal fun <T : Any> takeoverTile(
     current: T?,
     tiles: List<T>,

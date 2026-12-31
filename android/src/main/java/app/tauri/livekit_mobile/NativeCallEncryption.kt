@@ -182,7 +182,6 @@ internal class NativeCallEncryptionStates {
 
     fun clear() = states.clear()
 
-    /** [unencrypted] outranks every cryptor state: such media has no cryptor to report one. */
     fun wireFor(
         identity: String?,
         sids: Collection<String>,

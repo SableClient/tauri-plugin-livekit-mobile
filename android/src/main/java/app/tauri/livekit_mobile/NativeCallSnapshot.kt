@@ -104,7 +104,6 @@ internal fun mergeRemoteParticipants(
     return merged.values.sortedBy { it.identity }
 }
 
-/** The subscription to change to, or null to leave it alone. */
 internal fun subscriptionChange(
     source: Track.Source,
     desired: Boolean,

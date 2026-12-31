@@ -80,7 +80,5 @@ internal fun videoPublishDefaults(
     )
 }
 
-/** LiveKit publishes a backup codec from a second sender that never gets a
- * frame cryptor; naming the primary codec is how it is told to have none. */
 internal fun withoutBackupCodec(base: VideoTrackPublishDefaults): VideoTrackPublishDefaults =
     base.copy(backupCodec = BackupVideoCodec(codec = base.videoCodec))

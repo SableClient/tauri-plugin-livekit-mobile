@@ -330,7 +330,6 @@ class LivekitMobileForegroundService : Service() {
         ): Boolean {
             createNotificationChannels(context)
             val manager = NotificationManagerCompat.from(context)
-            // Android 13 exempts the CallStyle notification of a registered call.
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
                 !manager.areNotificationsEnabled()
             ) {
@@ -477,8 +476,6 @@ class LivekitMobileForegroundService : Service() {
     }
 }
 
-/** The microphone and camera types are refused in the background, and the call
- * must not lose its whole service to that. */
 internal fun foregroundTypeAttempts(types: Int): List<Int> =
     listOf(
         types,

@@ -41,7 +41,6 @@ dependencies {
     implementation("androidx.core:core-telecom:1.0.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("io.livekit:livekit-android:2.27.0")
-    // LiveKit's public protocol enums extend a type it only ships for runtime.
     compileOnly("com.google.protobuf:protobuf-javalite:3.22.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")

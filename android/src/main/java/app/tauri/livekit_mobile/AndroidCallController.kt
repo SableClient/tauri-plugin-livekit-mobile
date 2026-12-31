@@ -160,7 +160,6 @@ internal class AndroidCallController(
      * looks answered, and [onResult] tells the caller which happened.
      */
     fun answerCallFromNotification(callId: String, onResult: (Boolean) -> Unit) {
-        // The tap is what allows a service start from the background.
         onAnswered(callId)
         answerCall(callId) { answered ->
             if (answered) {
@@ -199,8 +198,6 @@ internal class AndroidCallController(
         }
         active.ringExpiry?.cancel()
         scope.launch {
-            // Cancelling addCall before Telecom hands over the control scope
-            // would leave the call in Telecom with nobody able to end it.
             awaitSettled(active)
             val control = active.control
             if (control == null) {
@@ -244,8 +241,6 @@ internal class AndroidCallController(
             // No hold/stream/transfer, matching the iOS call configuration.
             callCapabilities = 0,
         )
-        // Reports the outcome outside active.job, which ends with the call. A
-        // call ended before Telecom took it was never added for the caller.
         scope.launch {
             awaitSettled(active)
             onResult(active.control != null && activeCalls[callId] === active)

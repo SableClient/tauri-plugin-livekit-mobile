@@ -62,11 +62,7 @@ final class CallKitController: NSObject {
   /// bridge command.
   private var pendingEndActions: [UUID: (action: CXEndCallAction, enqueuedAt: DispatchTime)] = [:]
 
-  /// Mute actions the app requested itself, which must not be applied to the
-  /// room a second time.
   private var appInitiatedMuteActionIds: Set<UUID> = []
-  /// Calls the system currently shows as muted. A system action repeating this
-  /// state is an echo; any other one is the user pressing the button.
   private var mutedCalls: Set<UUID> = []
 
   /// UUIDs whose current answer/end action the app itself requested. The
@@ -182,7 +178,6 @@ final class CallKitController: NSObject {
     failure != .busy
   }
 
-  /// No CallKit or PushKit objects exist until StoreKit has reported the storefront.
   func start() {
     guard storefrontTask == nil else { return }
     applyAudioSessionOwnership()
@@ -243,8 +238,6 @@ final class CallKitController: NSObject {
     setupPushKit()
   }
 
-  /// Hands calls back to LiveKit alone. PushKit goes too: a VoIP push that
-  /// cannot be reported to CallKit gets the app terminated.
   private func stopCallKit() {
     discardCallState()
     provider?.invalidate()
@@ -347,8 +340,6 @@ final class CallKitController: NSObject {
     }
   }
 
-  /// Every audio object is orphaned by a media services reset, so the engine is
-  /// released and created again against a freshly configured session.
   private func rebuildAudio() {
     log("Media services were reset: rebuilding audio")
     setEngine(.none, reason: "media services reset")
@@ -448,8 +439,6 @@ final class CallKitController: NSObject {
       outcome(.unavailable)
       return
     }
-    // The push and the synced event share one UUID, so a call answered or
-    // declined through either must not ring again through the other.
     guard callByUUID[uuid] == nil, !endedCallIds.contains(uuid.uuidString) else {
       outcome(nil)
       return
@@ -848,8 +837,6 @@ final class CallKitController: NSObject {
       return
     }
 
-    // CallKit runs this completion before it delivers the action, so the call
-    // is only forgotten once the delegate has performed the end.
     appRequestedActions.insert(uuid)
     let action = CXEndCallAction(call: uuid)
     controller?.request(
@@ -953,10 +940,7 @@ final class CallKitController: NSObject {
   /// selected through their HFP input, and the built-in mic has to be restored
   /// explicitly or that preference keeps the output on the headset.
   func setAudioRoute(callId: String, routeId: String) {
-    // callId is unused; the route change is session-wide.
     let session = AVAudioSession.sharedInstance()
-    // LiveKit defaults to the speaker when it configures the session itself,
-    // which would override any other choice.
     if !ownsAudioSession {
       AudioManager.shared.audioSession.isSpeakerOutputPreferred = routeId == "speaker"
     }
@@ -1051,7 +1035,6 @@ final class CallKitController: NSObject {
 
   private var pendingActions: [SystemCallAction] = []
 
-  /// The queue is what the host acts on; the event only tells it to drain.
   private func publish(_ action: SystemCallAction) {
     pendingActions.append(action)
     triggerToJS("callkit_event", data: action)
@@ -1204,8 +1187,6 @@ extension CallKitController: PKPushRegistryDelegate {
       return
     }
 
-    // CallKit rejects a UUID it already tracks without touching that call, so
-    // a repeated push is reported again rather than skipped.
     if callByUUID[uuid] != nil {
       log("Repeated VoIP push for a tracked call")
       provider?.reportNewIncomingCall(with: uuid, update: Self.makeCallUpdate()) { _ in
@@ -1262,9 +1243,6 @@ extension CallKitController: CXProviderDelegate {
     // "Disconnecting communication channels, releasing network resources" is
     // the room itself, so it is torn down here rather than left running against
     // a call the system no longer knows about.
-    //
-    // A call CallKit has not accepted yet is not one of them: discarding its
-    // request lets it carry on without CallKit.
     let liveCalls = callByUUID.filter { systemState[$0.key] == .reported }
     let endActions = liveCalls.keys.map { uuid in
       SystemCallAction.end(uuid: uuid.uuidString, roomId: incomingPayloads[uuid]?.roomId)
@@ -1408,7 +1386,6 @@ extension CallKitController: CXProviderDelegate {
         uuid: uuid.uuidString, roomId: payload?.roomId,
         notificationEventId: answeredCalls.contains(uuid) ? nil : payload?.notificationEventId)
       publish(endAction)
-      // Declining a second call must not silence the one in progress.
       let otherCallOwnsAudio =
         roomController?.snapshot().callId.map { $0 != endedCallId } ?? false
       if !otherCallOwnsAudio { setEngine(.none, reason: "system-initiated end") }

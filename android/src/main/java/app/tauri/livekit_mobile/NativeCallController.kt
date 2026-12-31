@@ -205,7 +205,6 @@ internal class NativeCallController(
             (appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
                 .getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
 
-    /** A new room comes with its own audio handler and device module. */
     private fun restoreAudioDevices(target: Room) {
         chosenRoute?.let { audioHandler?.selectDevice(it) }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
@@ -502,8 +501,6 @@ internal class NativeCallController(
 
     fun cancelConnect(callId: String, invoke: Invoke) = endCall(callId, invoke)
 
-    /** Ends the live call a system surface hung up, if it is that one. A
-     * notification without an id means whatever is live. */
     fun disconnectSystemCall(systemCallId: String) {
         scope.launch {
             if (snapshot.callId == null) return@launch
@@ -511,7 +508,6 @@ internal class NativeCallController(
         }
     }
 
-    /** Telecom knows an incoming call by the ring's id, which the room does not share. */
     private fun isSystemCall(systemCallId: String): Boolean =
         systemCallId == snapshot.callId || (ring.answered && systemCallId == ring.callId)
 
@@ -623,7 +619,6 @@ internal class NativeCallController(
         }
     }
 
-    /** An encrypted call never plays media the sender did not encrypt. */
     private fun isRefused(publication: TrackPublication): Boolean =
         e2ee != null && publication.encryptionType == LivekitModels.Encryption.Type.NONE
 
@@ -685,13 +680,8 @@ internal class NativeCallController(
         }
     }
 
-    /** Reserves the one ring there is: the notification is shared and Telecom
-     * refuses a second ringing call, so another one must not touch either. */
     fun claimIncomingCall(callId: String): Boolean = !snapshot.isActive && ring.claim(callId)
 
-    /** Posts the ring. Telecom has to know the call first: it ignores a
-     * notification that was there before, and only a registered call may show
-     * one while notifications are denied. */
     fun presentIncomingCall(
         callId: String,
         callerName: String,
@@ -717,8 +707,6 @@ internal class NativeCallController(
         return true
     }
 
-    /** Turns the ring into the ongoing call in place: removing the notification
-     * first would cost the call the priority Telecom granted for it. */
     fun presentAnswered(callId: String) {
         if (!ring.answer(callId)) return
         scope.launch {
@@ -739,8 +727,6 @@ internal class NativeCallController(
         }
     }
 
-    /** The microphone and camera types can only be claimed while the app is in
-     * front, so a call answered behind the lock screen claims them here. */
     fun refreshForegroundService() {
         scope.launch {
             if (snapshot.isActive || ring.answered) startCallForegroundService()
@@ -750,7 +736,6 @@ internal class NativeCallController(
     /** Moves the notification off ringing or dialling once the room is up. */
     private fun presentOngoing() {
         val ongoing = presentation.ongoing()
-        // The incoming call screen waits to be told that the call connected.
         if (ongoing == presentation && ring.callId == null) return
         presentation = ongoing
         startCallForegroundService()
@@ -820,8 +805,6 @@ internal class NativeCallController(
         if (settled) invoke.resolve(snapshotJson()) else reject(invoke, NativeCallWire.ERR_MEDIA_FAILED)
     }
 
-    /** Runs [operation] in the publisher room once it is connected, and again
-     * when the call moved to another room meanwhile. */
     private suspend fun inPublisherRoom(
         media: CallMedia,
         operation: suspend (Room) -> Boolean,
@@ -842,8 +825,6 @@ internal class NativeCallController(
 
     private fun mediaChanged(change: NativeCallSnapshot.() -> NativeCallSnapshot) {
         transition(change)
-        // Every service type follows what is published: a muted call must not
-        // keep claiming a microphone it is not using.
         startCallForegroundService()
         emitSnapshotChanged()
     }
@@ -903,7 +884,6 @@ internal class NativeCallController(
     }
 
     private suspend fun applyScreenShare(media: CallMedia, share: ScreenShareRequest?): Boolean {
-        // The service type must be foreground before capture starts.
         if (share != null) startCallForegroundService()
         val applied =
             inPublisherRoom(media) { target ->
@@ -960,10 +940,6 @@ internal class NativeCallController(
         return published
     }
 
-    /**
-     * Publishes [track] disabled. LiveKit can send before it attaches a frame
-     * cryptor, and a mute can arrive while the publish is still in flight.
-     */
     private suspend fun publishSilenced(
         target: Room,
         track: Track,
@@ -984,8 +960,6 @@ internal class NativeCallController(
         return true
     }
 
-    /** Lets a silenced track send, encrypted if the call is, unless it was
-     * switched off meanwhile. */
     private fun releaseTrack(target: Room, publication: LocalTrackPublication) {
         if (target.localParticipant.trackPublications[publication.sid] !== publication) return
         val track = publication.track ?: return
@@ -1010,7 +984,6 @@ internal class NativeCallController(
         }
     }
 
-    /** A full reconnect publishes the same tracks again from new senders. */
     private fun silenceForReconnect(target: Room) {
         target.localParticipant.trackPublications.values.forEach { it.track?.enabled = false }
     }
@@ -1688,7 +1661,6 @@ internal class NativeCallController(
             is RoomEvent.ActiveSpeakersChanged -> applyParticipantStateIfChanged()
             is RoomEvent.TrackE2EEStateEvent -> {
                 if (event.publication.track == null) return
-                // The local tracks have their own cryptors; LiveKit's are idle.
                 val participant = event.participant as? RemoteParticipant ?: return
                 val identity = participant.identity?.value ?: return
                 encryptionStates.record(identity, event.publication.sid, event.state)
@@ -1951,8 +1923,6 @@ internal class NativeCallController(
 
     private class ScreenShareRequest(val consent: Intent, val audio: Boolean)
 
-    /** What one call publishes. A later call gets its own, so it never waits
-     * for an operation still unwinding in the previous call's room. */
     private inner class CallMedia {
         var connected = CompletableDeferred<Room>()
             private set
@@ -1970,9 +1940,7 @@ internal class NativeCallController(
                 mediaFailed { copy(screenShareEnabled = attempted == null) }
             }
 
-        /** The screen share dies with the room; the rest follows into the next. */
         fun leaveRoom() {
-            // Whoever still waits for the room this one replaces waits on.
             if (connected.isCompleted) connected = CompletableDeferred()
             screenShare.want(null)
             microphone.invalidate()

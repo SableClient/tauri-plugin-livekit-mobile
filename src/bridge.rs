@@ -262,7 +262,6 @@ fn idle_snapshot() -> NativeCallSnapshot {
     }
 }
 
-/// The webview that receives a call's snapshots.
 #[cfg(any(mobile, test))]
 #[derive(Default)]
 struct Owner(Mutex<Option<CallOwner>>);
@@ -384,12 +383,10 @@ impl<R: Runtime> NativeCallBridge<R> {
             return invalid_request();
         }
         let call_id = &request.call_id;
-        // Snapshots can arrive before the connect resolves.
         let claimed = self.owner.claim(call_id, &owner_label);
         let result = self.connect(&request).await;
         let running = match &result {
             Ok(snapshot) => snapshot.is_live(),
-            // The native state stayed unknown, so a room may still be running.
             Err(Error::Timeout) => true,
             Err(_) => false,
         };
@@ -423,8 +420,6 @@ impl<R: Runtime> NativeCallBridge<R> {
         if !matches!(result, Err(Error::Timeout)) {
             return result;
         }
-        // The native connect may still be resolving: cancel it and report the
-        // state the native side ends up in.
         let _ = self
             .mobile
             .cancel_native_call_connect(DisconnectNativeCallRequest {
@@ -452,8 +447,6 @@ impl<R: Runtime> NativeCallBridge<R> {
         result
     }
 
-    /// The first webview to query an unowned live room, for example after its
-    /// owner was destroyed, becomes its owner.
     pub async fn get_native_call_state(&self, caller_label: String) -> Result<NativeCallSnapshot> {
         let snapshot = self.mobile.get_native_call_state().await?;
         if let Some(call_id) = snapshot.call_id.as_deref().filter(|_| snapshot.is_live()) {

@@ -42,7 +42,6 @@ export type NativeCallEncryptionState =
   | 'missing_key'
   | 'encryption_failed'
   | 'decryption_failed'
-  /** The participant publishes media in clear in an encrypted call. */
   | 'unencrypted'
   | 'internal_error';
 
@@ -446,7 +445,6 @@ export const setAudioInput = (request: SetAudioInputRequest): Promise<NativeCall
 export const updateCallDisplay = (request: UpdateCallDisplayRequest): Promise<NativeCallSnapshot> =>
   invoke<NativeCallSnapshot>('plugin:livekit-mobile|update_call_display', { payload: request });
 
-/** Calls `handler` once for every system-call action, including those queued before this call. */
 export const onSystemCallAction = async (
   handler: (action: SystemCallAction) => void
 ): Promise<PluginListener> => {

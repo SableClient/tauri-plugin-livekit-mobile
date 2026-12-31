@@ -226,7 +226,6 @@ internal class ReportIncomingCallArgs {
     var roomId: String? = null
     var expiresAtMs: Long? = null
 
-    /** callId already is the notification event id here; iOS needs both. */
     var notificationEventId: String? = null
 }
 
@@ -301,8 +300,6 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
 
     private data class ScreenShareConsent(val invoke: Invoke, val callId: String, val audio: Boolean)
 
-    /** The consent dialog carries no arguments of its own, and the activity
-     * result has the same single callback slot as a permission request. */
     private val pendingScreenShare = SinglePermissionRequest<ScreenShareConsent>()
 
     private val pictureInPicture =
@@ -498,7 +495,6 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
         controller.cancelConnect(args.callId, invoke)
     }
 
-    /** A connect still waiting for its permission prompt is in flight too. */
     private fun cancelPendingConnect(callId: String) {
         pendingPermission
             .cancelIf { it is PendingPermission.Connect && it.args.callId == callId }
@@ -534,7 +530,6 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
         controller.setMicrophoneEnabled(args.callId, args.enabled, invoke)
     }
 
-    /** Switching off replaces a switch-on that is still waiting for its prompt. */
     private fun settlePrompt(replaced: (PendingPermission) -> Boolean) {
         pendingPermission.cancelIf(replaced)?.invoke?.resolve(controller.snapshotJson())
     }
@@ -675,7 +670,6 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
 
     @ActivityCallback
     fun handleScreenCaptureConsent(invoke: Invoke, result: ActivityResult) {
-        // Null once a stop or a teardown already settled this invoke.
         val consent = pendingScreenShare.complete(invoke.id) ?: return
         val data = result.data
         if (result.resultCode != Activity.RESULT_OK || data == null) {
@@ -818,8 +812,6 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
             return
         }
-        // The provider only exists once the connect runs, so a key that arrives
-        // during its permission prompt joins the ones it will install.
         val connecting = pendingPermission.peek() as? PendingPermission.Connect
         if (connecting != null && connecting.args.callId == args.callId &&
             !connecting.args.encryptionKeys.isNullOrEmpty()
