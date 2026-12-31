@@ -3,13 +3,19 @@
 //! Only validation, time-bounded invocation forwarding, and owner-webview
 //! event delivery live here; the contract itself is documented in the README.
 
+#[cfg(not(mobile))]
 use std::marker::PhantomData;
-
-use tauri::{async_runtime, AppHandle, Runtime};
-use tokio::sync::{mpsc, oneshot};
-
 #[cfg(mobile)]
-use tauri::{Emitter, EventTarget};
+use std::sync::Arc;
+#[cfg(any(mobile, test))]
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use tauri::Runtime;
+#[cfg(mobile)]
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle, Emitter, EventTarget,
+};
 
 #[cfg(mobile)]
 use crate::mobile::{MobileBackend, NativeConnectCallRequest};
@@ -38,145 +44,96 @@ use crate::models::{NativeCallChannelEvent, NativeConnectCallFields};
 pub(crate) const NATIVE_CALL_EVENT: &str = "plugin:livekit-mobile://native-call-event";
 
 /// Declares the commands whose bridge-side work is exactly "validate, then
-/// forward to native": each entry generates the `Forwarded` variant, the
-/// `NativeCallBridge` method, and both platform handlers.
+/// forward to native": each entry generates the `NativeCallBridge` method.
 ///
 /// `|r| ...` binds the whole request, so a command validating more than its
 /// call id says so in the entry instead of growing a handler.
 macro_rules! forwarded_commands {
     (
         $(
-            $variant:ident($request:ty) -> $output:ty
-                => $method:ident, |$request_ref:ident| $valid:expr;
+            $method:ident($request:ty) -> $output:ty, |$request_ref:ident| $valid:expr;
         )*
     ) => {
-        pub(crate) enum Forwarded {
-            $($variant($request, oneshot::Sender<Result<$output>>),)*
-        }
-
         impl<R: Runtime> NativeCallBridge<R> {
             $(
+                #[cfg(mobile)]
                 pub async fn $method(&self, request: $request) -> Result<$output> {
-                    self.send(|response| {
-                        Command::Forwarded(Forwarded::$variant(request, response))
-                    })
-                    .await
+                    let $request_ref = &request;
+                    if !($valid) {
+                        return invalid_request();
+                    }
+                    self.mobile.$method(request).await
+                }
+
+                #[cfg(not(mobile))]
+                pub async fn $method(&self, _request: $request) -> Result<$output> {
+                    unavailable()
                 }
             )*
-        }
-
-        impl<R: Runtime> Actor<R> {
-            #[cfg(mobile)]
-            async fn handle_forwarded(&mut self, command: Forwarded) {
-                match command {
-                    $(
-                        Forwarded::$variant(request, response) => {
-                            let $request_ref = &request;
-                            if !($valid) {
-                                let _ = response.send(invalid_request());
-                                return;
-                            }
-                            let result = self.mobile.$method(request).await;
-                            let _ = response.send(result);
-                        }
-                    )*
-                }
-            }
-
-            #[cfg(not(mobile))]
-            async fn handle_forwarded(&mut self, command: Forwarded) {
-                match command {
-                    $(
-                        Forwarded::$variant(request, response) => {
-                            let _ = &request;
-                            let _ = response.send(unavailable());
-                        }
-                    )*
-                }
-            }
         }
     };
 }
 
-/// Commands whose handler owns extra state: connect and disconnect move
-/// `owner_label`, `GetNativeCallState` may claim it, drain has no request.
-pub(crate) enum Command {
-    GetNativeCallCapabilities(oneshot::Sender<Result<NativeCallCapabilities>>),
-    ConnectNativeCall(
-        Box<ConnectNativeCallRequest>,
-        String,
-        oneshot::Sender<Result<NativeCallSnapshot>>,
-    ),
-    DisconnectNativeCall(
-        DisconnectNativeCallRequest,
-        oneshot::Sender<Result<NativeCallSnapshot>>,
-    ),
-    GetNativeCallState(String, oneshot::Sender<Result<NativeCallSnapshot>>),
-    DrainPendingSystemCallActions(oneshot::Sender<Result<Vec<SystemCallAction>>>),
-    GetVoipToken(oneshot::Sender<Result<Option<String>>>),
-    Forwarded(Forwarded),
-}
-
 forwarded_commands! {
-    SetNativeCallMicrophoneEnabled(SetNativeCallMicrophoneEnabledRequest) -> NativeCallSnapshot
-        => set_native_call_microphone_enabled, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallCameraEnabled(SetNativeCallCameraEnabledRequest) -> NativeCallSnapshot
-        => set_native_call_camera_enabled, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallAudioProcessing(SetNativeCallAudioProcessingRequest) -> NativeCallSnapshot
-        => set_native_call_audio_processing, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallParticipantVolume(SetNativeCallParticipantVolumeRequest) -> NativeCallSnapshot
-        => set_native_call_participant_volume, |r| call_id_is_valid(&r.call_id)
+    set_native_call_microphone_enabled(SetNativeCallMicrophoneEnabledRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_camera_enabled(SetNativeCallCameraEnabledRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_audio_processing(SetNativeCallAudioProcessingRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_participant_volume(SetNativeCallParticipantVolumeRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id)
             && !r.identity.trim().is_empty()
             && r.volume.is_finite();
-    SetNativeCallScreenShareEnabled(SetNativeCallScreenShareEnabledRequest) -> NativeCallSnapshot
-        => set_native_call_screen_share_enabled, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallPiPEnabled(SetNativeCallPiPEnabledRequest) -> NativeCallSnapshot
-        => set_native_call_pip_enabled, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallDeafened(SetNativeCallDeafenedRequest) -> NativeCallSnapshot
-        => set_native_call_deafened, |r| call_id_is_valid(&r.call_id);
-    SwitchNativeCallCamera(SwitchNativeCallCameraRequest) -> NativeCallSnapshot
-        => switch_native_call_camera, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallRemoteVideoOverlay(SetNativeCallRemoteVideoOverlayRequest) -> NativeCallSnapshot
-        => set_native_call_remote_video_overlay, |r| remote_video_overlay_request_is_valid(r);
-    ClearNativeCallRemoteVideoOverlay(ClearNativeCallRemoteVideoOverlayRequest) -> NativeCallSnapshot
-        => clear_native_call_remote_video_overlay, |r| clear_remote_video_overlay_request_is_valid(r);
-    SetNativeCallLocalVideoOverlay(SetNativeCallLocalVideoOverlayRequest) -> NativeCallSnapshot
-        => set_native_call_local_video_overlay, |r| local_video_overlay_request_is_valid(r);
-    ClearNativeCallLocalVideoOverlay(ClearNativeCallLocalVideoOverlayRequest) -> NativeCallSnapshot
-        => clear_native_call_local_video_overlay, |r| call_id_is_valid(&r.call_id);
-    SetNativeCallEncryptionKey(SetNativeCallEncryptionKeyRequest) -> NativeCallSnapshot
-        => set_native_call_encryption_key, |r| call_id_is_valid(&r.call_id)
+    set_native_call_screen_share_enabled(SetNativeCallScreenShareEnabledRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_pip_enabled(SetNativeCallPiPEnabledRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_deafened(SetNativeCallDeafenedRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    switch_native_call_camera(SwitchNativeCallCameraRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_remote_video_overlay(SetNativeCallRemoteVideoOverlayRequest) -> NativeCallSnapshot,
+        |r| remote_video_overlay_request_is_valid(r);
+    clear_native_call_remote_video_overlay(ClearNativeCallRemoteVideoOverlayRequest) -> NativeCallSnapshot,
+        |r| clear_remote_video_overlay_request_is_valid(r);
+    set_native_call_local_video_overlay(SetNativeCallLocalVideoOverlayRequest) -> NativeCallSnapshot,
+        |r| local_video_overlay_request_is_valid(r);
+    clear_native_call_local_video_overlay(ClearNativeCallLocalVideoOverlayRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id);
+    set_native_call_encryption_key(SetNativeCallEncryptionKeyRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id)
             && encryption_key_material_is_valid(&r.identity, &r.key);
-    ReconcileNativeCallBackends(ReconcileNativeCallBackendsRequest) -> NativeCallSnapshot
-        => reconcile_native_call_backends, |r| reconcile_backends_request_is_valid(r);
-    StartSystemCall(StartSystemCallRequest) -> ()
-        => start_system_call, |r| !r.call_id.trim().is_empty()
+    reconcile_native_call_backends(ReconcileNativeCallBackendsRequest) -> NativeCallSnapshot,
+        |r| reconcile_backends_request_is_valid(r);
+    start_system_call(StartSystemCallRequest) -> (),
+        |r| !r.call_id.trim().is_empty()
             && !r.uuid.trim().is_empty()
             && !r.caller_name.trim().is_empty();
-    ReportIncomingCall(ReportIncomingCallRequest) -> ()
-        => report_incoming_call, |r| !r.call_id.trim().is_empty()
+    report_incoming_call(ReportIncomingCallRequest) -> (),
+        |r| !r.call_id.trim().is_empty()
             && !r.uuid.trim().is_empty()
             && !r.caller_name.trim().is_empty();
-    EndSystemCall(EndSystemCallRequest) -> ()
-        => end_system_call, |r| !r.call_id.trim().is_empty();
-    SetSystemCallMuted(SetSystemCallMutedRequest) -> ()
-        => set_system_call_muted, |r| !r.call_id.trim().is_empty();
-    FulfillAnswerCall(FulfillAnswerCallRequest) -> ()
-        => fulfill_answer_call, |r| !r.uuid.trim().is_empty();
-    FulfillEndCall(FulfillEndCallRequest) -> ()
-        => fulfill_end_call, |r| !r.uuid.trim().is_empty();
-    ReportSystemCallConnected(ReportConnectedRequest) -> ()
-        => report_system_call_connected, |r| !r.uuid.trim().is_empty();
-    GetAudioRoutes(GetAudioRoutesRequest) -> GetAudioRoutesResponse
-        => get_audio_routes, |r| call_id_is_valid(&r.call_id);
-    SetAudioRoute(SetAudioRouteRequest) -> NativeCallSnapshot
-        => set_audio_route, |r| call_id_is_valid(&r.call_id)
+    end_system_call(EndSystemCallRequest) -> (),
+        |r| !r.call_id.trim().is_empty();
+    set_system_call_muted(SetSystemCallMutedRequest) -> (),
+        |r| !r.call_id.trim().is_empty();
+    fulfill_answer_call(FulfillAnswerCallRequest) -> (),
+        |r| !r.uuid.trim().is_empty();
+    fulfill_end_call(FulfillEndCallRequest) -> (),
+        |r| !r.uuid.trim().is_empty();
+    report_system_call_connected(ReportConnectedRequest) -> (),
+        |r| !r.uuid.trim().is_empty();
+    get_audio_routes(GetAudioRoutesRequest) -> GetAudioRoutesResponse,
+        |r| call_id_is_valid(&r.call_id);
+    set_audio_route(SetAudioRouteRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id)
             && !r.route_id.trim().is_empty();
-    SetAudioInput(SetAudioInputRequest) -> NativeCallSnapshot
-        => set_audio_input, |r| call_id_is_valid(&r.call_id)
+    set_audio_input(SetAudioInputRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id)
             && !r.input_id.trim().is_empty();
-    UpdateCallDisplay(UpdateCallDisplayRequest) -> NativeCallSnapshot
-        => update_call_display, |r| call_id_is_valid(&r.call_id)
+    update_call_display(UpdateCallDisplayRequest) -> NativeCallSnapshot,
+        |r| call_id_is_valid(&r.call_id)
             && !r.caller_name.trim().is_empty();
 }
 
@@ -305,66 +262,117 @@ fn idle_snapshot() -> NativeCallSnapshot {
     }
 }
 
-struct Actor<R: Runtime> {
-    #[cfg(not(mobile))]
-    _runtime: PhantomData<fn() -> R>,
-    #[cfg(mobile)]
-    app: AppHandle<R>,
-    commands: mpsc::Receiver<Command>,
-    #[cfg(mobile)]
-    internal_tx: mpsc::UnboundedSender<NativeCallChannelEvent>,
-    #[cfg(mobile)]
-    internal_rx: mpsc::UnboundedReceiver<NativeCallChannelEvent>,
-    #[cfg(mobile)]
-    mobile: MobileBackend<R>,
-    /// Webview label that currently receives snapshot events.
-    #[cfg(mobile)]
-    owner_label: Option<String>,
+/// The webview that receives a call's snapshots.
+#[cfg(any(mobile, test))]
+#[derive(Default)]
+struct Owner(Mutex<Option<CallOwner>>);
+
+#[cfg(any(mobile, test))]
+struct CallOwner {
+    call_id: String,
+    label: String,
+}
+
+#[cfg(any(mobile, test))]
+impl Owner {
+    fn slot(&self) -> MutexGuard<'_, Option<CallOwner>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn assign(&self, call_id: &str, label: &str) {
+        *self.slot() = Some(CallOwner {
+            call_id: call_id.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+
+    fn claim(&self, call_id: &str, label: &str) -> bool {
+        let mut slot = self.slot();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(CallOwner {
+            call_id: call_id.to_owned(),
+            label: label.to_owned(),
+        });
+        true
+    }
+
+    fn release(&self, call_id: &str) {
+        self.slot().take_if(|owner| owner.call_id == call_id);
+    }
+
+    fn label(&self, call_id: &str) -> Option<String> {
+        self.slot()
+            .as_ref()
+            .filter(|owner| owner.call_id == call_id)
+            .map(|owner| owner.label.clone())
+    }
 }
 
 pub struct NativeCallBridge<R: Runtime> {
-    commands: mpsc::Sender<Command>,
+    #[cfg(mobile)]
+    app: AppHandle<R>,
+    #[cfg(mobile)]
+    mobile: MobileBackend<R>,
+    #[cfg(mobile)]
+    owner: Arc<Owner>,
+    #[cfg(not(mobile))]
     _runtime: PhantomData<fn() -> R>,
 }
 
+#[cfg(not(mobile))]
 impl<R: Runtime> NativeCallBridge<R> {
-    #[cfg(not(mobile))]
-    pub(crate) fn new(_app: AppHandle<R>) -> Self {
-        let (commands, command_rx) = mpsc::channel(32);
-        async_runtime::spawn(run_actor::<R>(command_rx));
+    pub(crate) fn new() -> Self {
         Self {
-            commands,
             _runtime: PhantomData,
         }
-    }
-
-    #[cfg(mobile)]
-    pub(crate) fn new(app: AppHandle<R>, mobile: MobileBackend<R>) -> Self {
-        let (commands, command_rx) = mpsc::channel(32);
-        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
-        async_runtime::spawn(run_actor(app, command_rx, internal_tx, internal_rx, mobile));
-        Self {
-            commands,
-            _runtime: PhantomData,
-        }
-    }
-
-    async fn send<T>(
-        &self,
-        command: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
-    ) -> Result<T> {
-        let (response, result) = oneshot::channel();
-        self.commands
-            .send(command(response))
-            .await
-            .map_err(|_| Error::failure(NativeCallFailureCode::Unavailable))?;
-        result
-            .await
-            .map_err(|_| Error::failure(NativeCallFailureCode::Unavailable))?
     }
 
     pub async fn get_native_call_capabilities(&self) -> Result<NativeCallCapabilities> {
-        self.send(Command::GetNativeCallCapabilities).await
+        Ok(NativeCallCapabilities::current())
+    }
+
+    pub async fn connect_native_call(
+        &self,
+        _request: ConnectNativeCallRequest,
+        _owner_label: String,
+    ) -> Result<NativeCallSnapshot> {
+        unavailable()
+    }
+
+    pub async fn disconnect_native_call(
+        &self,
+        _request: DisconnectNativeCallRequest,
+    ) -> Result<NativeCallSnapshot> {
+        unavailable()
+    }
+
+    pub async fn get_native_call_state(&self, _caller_label: String) -> Result<NativeCallSnapshot> {
+        Ok(idle_snapshot())
+    }
+
+    pub async fn drain_pending_system_call_actions(&self) -> Result<Vec<SystemCallAction>> {
+        unavailable()
+    }
+
+    pub async fn get_voip_token(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[cfg(mobile)]
+impl<R: Runtime> NativeCallBridge<R> {
+    pub(crate) fn new(app: AppHandle<R>, mobile: MobileBackend<R>) -> Self {
+        Self {
+            app,
+            mobile,
+            owner: Arc::default(),
+        }
+    }
+
+    pub async fn get_native_call_capabilities(&self) -> Result<NativeCallCapabilities> {
+        self.mobile.get_native_call_capabilities().await
     }
 
     pub async fn connect_native_call(
@@ -372,126 +380,28 @@ impl<R: Runtime> NativeCallBridge<R> {
         request: ConnectNativeCallRequest,
         owner_label: String,
     ) -> Result<NativeCallSnapshot> {
-        self.send(|response| Command::ConnectNativeCall(Box::new(request), owner_label, response))
-            .await
-    }
-
-    pub async fn disconnect_native_call(
-        &self,
-        request: DisconnectNativeCallRequest,
-    ) -> Result<NativeCallSnapshot> {
-        self.send(|response| Command::DisconnectNativeCall(request, response))
-            .await
-    }
-
-    pub async fn get_native_call_state(&self, caller_label: String) -> Result<NativeCallSnapshot> {
-        self.send(|response| Command::GetNativeCallState(caller_label, response))
-            .await
-    }
-
-    pub async fn drain_pending_system_call_actions(&self) -> Result<Vec<SystemCallAction>> {
-        self.send(Command::DrainPendingSystemCallActions).await
-    }
-
-    pub async fn get_voip_token(&self) -> Result<Option<String>> {
-        self.send(Command::GetVoipToken).await
-    }
-}
-
-#[cfg(not(mobile))]
-async fn run_actor<R: Runtime>(commands: mpsc::Receiver<Command>) {
-    let mut actor: Actor<R> = Actor {
-        _runtime: PhantomData,
-        commands,
-    };
-    while let Some(command) = actor.commands.recv().await {
-        actor.handle_command(command).await;
-    }
-}
-
-#[cfg(mobile)]
-async fn run_actor<R: Runtime>(
-    app: AppHandle<R>,
-    commands: mpsc::Receiver<Command>,
-    internal_tx: mpsc::UnboundedSender<NativeCallChannelEvent>,
-    internal_rx: mpsc::UnboundedReceiver<NativeCallChannelEvent>,
-    mobile: MobileBackend<R>,
-) {
-    let mut actor = Actor {
-        app,
-        commands,
-        internal_tx,
-        internal_rx,
-        mobile,
-        owner_label: None,
-    };
-    loop {
-        tokio::select! {
-            command = actor.commands.recv() => {
-                let Some(command) = command else { break };
-                actor.handle_command(command).await;
-            }
-            internal = actor.internal_rx.recv() => {
-                let Some(internal) = internal else { break };
-                actor.handle_channel_event(internal);
-            }
-        }
-    }
-}
-
-impl<R: Runtime> Actor<R> {
-    async fn handle_command(&mut self, command: Command) {
-        match command {
-            Command::GetNativeCallCapabilities(response) => {
-                self.handle_get_native_call_capabilities(response).await
-            }
-            Command::ConnectNativeCall(request, owner_label, response) => {
-                self.handle_connect_native_call(*request, owner_label, response)
-                    .await
-            }
-            Command::DisconnectNativeCall(request, response) => {
-                self.handle_disconnect_native_call(request, response).await
-            }
-            Command::GetNativeCallState(caller_label, response) => {
-                self.handle_get_native_call_state(caller_label, response)
-                    .await
-            }
-            Command::DrainPendingSystemCallActions(response) => {
-                self.handle_drain_pending_system_call_actions(response)
-                    .await
-            }
-            Command::GetVoipToken(response) => self.handle_get_voip_token(response).await,
-            Command::Forwarded(command) => self.handle_forwarded(command).await,
-        }
-    }
-
-    async fn handle_get_native_call_capabilities(
-        &mut self,
-        response: oneshot::Sender<Result<NativeCallCapabilities>>,
-    ) {
-        #[cfg(mobile)]
-        let result = self.mobile.get_native_call_capabilities().await;
-        #[cfg(not(mobile))]
-        let result = Ok(NativeCallCapabilities::current());
-
-        let _ = response.send(result);
-    }
-
-    #[cfg(mobile)]
-    async fn handle_connect_native_call(
-        &mut self,
-        request: ConnectNativeCallRequest,
-        owner_label: String,
-        response: oneshot::Sender<Result<NativeCallSnapshot>>,
-    ) {
         if !connect_request_is_valid(&request) {
-            let _ = response.send(invalid_request());
-            return;
+            return invalid_request();
         }
+        let call_id = &request.call_id;
+        // Snapshots can arrive before the connect resolves.
+        let claimed = self.owner.claim(call_id, &owner_label);
+        let result = self.connect(&request).await;
+        let running = match &result {
+            Ok(snapshot) => snapshot.is_live(),
+            // The native state stayed unknown, so a room may still be running.
+            Err(Error::Timeout) => true,
+            Err(_) => false,
+        };
+        if running && !claimed {
+            self.owner.assign(call_id, &owner_label);
+        } else if claimed && !running {
+            self.owner.release(call_id);
+        }
+        result
+    }
 
-        // The channel hands snapshot events directly to the actor queue; the
-        // sender half outlives this handler inside the native invoke payload.
-        let channel = MobileBackend::<R>::native_call_event_channel(self.internal_tx.clone());
+    async fn connect(&self, request: &ConnectNativeCallRequest) -> Result<NativeCallSnapshot> {
         let result = self
             .mobile
             .connect_native_call(NativeConnectCallRequest {
@@ -507,161 +417,74 @@ impl<R: Runtime> Actor<R> {
                     caller_name: request.caller_name.as_deref(),
                     video: &request.video,
                 },
-                channel,
+                channel: self.event_channel(request.call_id.clone()),
             })
             .await;
-
-        let result = match result {
-            Ok(snapshot) => Ok(snapshot),
-            Err(Error::Timeout) => {
-                // Timeout recovery: the native connect may still be resolving,
-                // so cancel it natively and reconcile against the native-truth
-                // snapshot instead of just abandoning the channel (which would
-                // orphan a room that survives cancellation from its events).
-                let _ = self
-                    .mobile
-                    .cancel_native_call_connect(DisconnectNativeCallRequest {
-                        call_id: request.call_id.clone(),
-                    })
-                    .await;
-                match self.mobile.get_native_call_state().await {
-                    Ok(snapshot) => Ok(snapshot),
-                    Err(_) => Err(Error::Timeout),
-                }
-            }
-            Err(error) => Err(error),
-        };
-
-        match result {
-            Ok(snapshot) => {
-                if snapshot.is_live() {
-                    self.owner_label = Some(owner_label);
-                }
-                let _ = response.send(Ok(snapshot));
-            }
-            Err(Error::Timeout) => {
-                // Native state stayed unknown; keep ownership so a still
-                // running room keeps delivering events.
-                self.owner_label = Some(owner_label);
-                let _ = response.send(Err(Error::Timeout));
-            }
-            Err(error) => {
-                let _ = response.send(Err(error));
-            }
+        if !matches!(result, Err(Error::Timeout)) {
+            return result;
         }
+        // The native connect may still be resolving: cancel it and report the
+        // state the native side ends up in.
+        let _ = self
+            .mobile
+            .cancel_native_call_connect(DisconnectNativeCallRequest {
+                call_id: request.call_id.clone(),
+            })
+            .await;
+        self.mobile
+            .get_native_call_state()
+            .await
+            .map_err(|_| Error::Timeout)
     }
 
-    #[cfg(not(mobile))]
-    async fn handle_connect_native_call(
-        &mut self,
-        request: ConnectNativeCallRequest,
-        owner_label: String,
-        response: oneshot::Sender<Result<NativeCallSnapshot>>,
-    ) {
-        let _ = (&request, &owner_label);
-        let _ = response.send(unavailable());
-    }
-
-    #[cfg(mobile)]
-    async fn handle_disconnect_native_call(
-        &mut self,
+    pub async fn disconnect_native_call(
+        &self,
         request: DisconnectNativeCallRequest,
-        response: oneshot::Sender<Result<NativeCallSnapshot>>,
-    ) {
+    ) -> Result<NativeCallSnapshot> {
         if !call_id_is_valid(&request.call_id) {
-            let _ = response.send(invalid_request());
-            return;
+            return invalid_request();
         }
+        let call_id = request.call_id.clone();
         let result = self.mobile.disconnect_native_call(request).await;
         if matches!(&result, Ok(snapshot) if !snapshot.is_live()) {
-            self.owner_label = None;
+            self.owner.release(&call_id);
         }
-        let _ = response.send(result);
+        result
     }
 
-    #[cfg(not(mobile))]
-    async fn handle_disconnect_native_call(
-        &mut self,
-        request: DisconnectNativeCallRequest,
-        response: oneshot::Sender<Result<NativeCallSnapshot>>,
-    ) {
-        let _ = &request;
-        let _ = response.send(unavailable());
+    /// The first webview to query an unowned live room, for example after its
+    /// owner was destroyed, becomes its owner.
+    pub async fn get_native_call_state(&self, caller_label: String) -> Result<NativeCallSnapshot> {
+        let snapshot = self.mobile.get_native_call_state().await?;
+        if let Some(call_id) = snapshot.call_id.as_deref().filter(|_| snapshot.is_live()) {
+            self.owner.claim(call_id, &caller_label);
+        }
+        Ok(snapshot)
     }
 
-    async fn handle_get_native_call_state(
-        &mut self,
-        caller_label: String,
-        response: oneshot::Sender<Result<NativeCallSnapshot>>,
-    ) {
-        #[cfg(mobile)]
-        let result = {
-            let result = self.mobile.get_native_call_state().await;
-            if let Ok(snapshot) = &result {
-                // Ownership reclaim: the first webview to query an unowned
-                // live room (e.g. after its owner webview was destroyed)
-                // becomes the new event owner.
-                if snapshot.is_live() && self.owner_label.is_none() && !caller_label.is_empty() {
-                    self.owner_label = Some(caller_label.clone());
+    pub async fn drain_pending_system_call_actions(&self) -> Result<Vec<SystemCallAction>> {
+        self.mobile.drain_pending_system_call_actions().await
+    }
+
+    pub async fn get_voip_token(&self) -> Result<Option<String>> {
+        self.mobile.get_voip_token().await
+    }
+
+    fn event_channel(&self, call_id: String) -> Channel<NativeCallChannelEvent> {
+        let app = self.app.clone();
+        let owner = self.owner.clone();
+        Channel::new(move |body: InvokeResponseBody| {
+            if let Ok(NativeCallChannelEvent::SnapshotChanged { snapshot }) = body.deserialize() {
+                if let Some(label) = owner.label(&call_id) {
+                    let live = snapshot.is_live();
+                    let _ = app.emit_to(EventTarget::webview(label), NATIVE_CALL_EVENT, snapshot);
+                    if !live {
+                        owner.release(&call_id);
+                    }
                 }
             }
-            result
-        };
-        #[cfg(not(mobile))]
-        let result = {
-            let _ = &caller_label;
-            Ok(idle_snapshot())
-        };
-
-        let _ = response.send(result);
-    }
-
-    #[cfg(mobile)]
-    async fn handle_drain_pending_system_call_actions(
-        &mut self,
-        response: oneshot::Sender<Result<Vec<SystemCallAction>>>,
-    ) {
-        let result = self.mobile.drain_pending_system_call_actions().await;
-        let _ = response.send(result);
-    }
-
-    #[cfg(not(mobile))]
-    async fn handle_drain_pending_system_call_actions(
-        &mut self,
-        response: oneshot::Sender<Result<Vec<SystemCallAction>>>,
-    ) {
-        let _ = response.send(unavailable());
-    }
-
-    #[cfg(mobile)]
-    async fn handle_get_voip_token(&mut self, response: oneshot::Sender<Result<Option<String>>>) {
-        let result = self.mobile.get_voip_token().await;
-        let _ = response.send(result);
-    }
-
-    #[cfg(not(mobile))]
-    async fn handle_get_voip_token(&mut self, response: oneshot::Sender<Result<Option<String>>>) {
-        let _ = response.send(Ok(None));
-    }
-
-    #[cfg(mobile)]
-    fn handle_channel_event(&mut self, event: NativeCallChannelEvent) {
-        match event {
-            NativeCallChannelEvent::SnapshotChanged { snapshot } => {
-                // Targeted delivery: only the owner webview receives
-                // snapshots; nothing is broadcast.
-                let Some(label) = self.owner_label.clone() else {
-                    return;
-                };
-                let live = snapshot.is_live();
-                let _ = self
-                    .app
-                    .emit_to(EventTarget::webview(label), NATIVE_CALL_EVENT, snapshot);
-                if !live {
-                    self.owner_label = None;
-                }
-            }
-        }
+            Ok(())
+        })
     }
 }
 
@@ -670,7 +493,7 @@ mod tests {
     use super::{
         call_id_is_valid, clear_remote_video_overlay_request_is_valid, connect_request_is_valid,
         encryption_key_material_is_valid, local_video_overlay_request_is_valid,
-        reconcile_backends_request_is_valid, remote_video_overlay_request_is_valid,
+        reconcile_backends_request_is_valid, remote_video_overlay_request_is_valid, Owner,
     };
     use crate::models::{
         ClearNativeCallRemoteVideoOverlayRequest, ConnectNativeCallRequest, EncryptionKey,
@@ -719,6 +542,29 @@ mod tests {
             publisher_id: publisher_id.into(),
             backends,
         }
+    }
+
+    #[test]
+    fn only_the_owned_call_delivers_snapshots() {
+        let owner = Owner::default();
+        assert!(owner.claim("first", "main"));
+        assert_eq!(owner.label("first").as_deref(), Some("main"));
+        assert_eq!(owner.label("second"), None);
+        assert!(!owner.claim("second", "other"));
+        assert_eq!(owner.label("first").as_deref(), Some("main"));
+        owner.assign("second", "other");
+        assert_eq!(owner.label("first"), None);
+        assert_eq!(owner.label("second").as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_cancelled_connect_keeps_the_next_call_owned() {
+        let owner = Owner::default();
+        assert!(owner.claim("first", "main"));
+        owner.release("first");
+        assert!(owner.claim("second", "main"));
+        owner.release("first");
+        assert_eq!(owner.label("second").as_deref(), Some("main"));
     }
 
     #[test]

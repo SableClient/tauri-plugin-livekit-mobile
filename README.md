@@ -358,6 +358,9 @@ at a dead context. The first webview to call `getNativeCallState` while such
 an otherwise unowned room is reported live becomes its new owner and receives
 subsequent snapshots.
 
+Commands run concurrently: a slow connect delays no other command, and
+`disconnectNativeCall` cancels a connect that is still running.
+
 Limitations to be aware of:
 
 - Ownership is tracked by **webview label** (the only stable identity

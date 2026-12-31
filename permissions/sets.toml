@@ -62,5 +62,5 @@ permissions = [
 
 [[set]]
 identifier = "audio-routes"
-description = "Listing and selecting the call's audio output route."
-permissions = ["allow-get-audio-routes", "allow-set-audio-route"]
+description = "Listing and selecting the call's audio output route and input."
+permissions = ["allow-get-audio-routes", "allow-set-audio-route", "allow-set-audio-input"]

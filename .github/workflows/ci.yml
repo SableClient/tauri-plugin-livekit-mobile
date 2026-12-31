@@ -12,12 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       # Tauri's Linux target dependencies require GTK/GLib even without tauri/wry.
       - run: sudo apt-get update && sudo apt-get install --yes libgtk-3-dev libwebkit2gtk-4.1-dev
       - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-
 
   javascript:
     runs-on: ubuntu-latest
@@ -35,6 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -44,11 +48,13 @@ jobs:
           gradle-version: "8.14.3"
       - name: Provide tauri-android project
         run: |
-          git clone --depth 1 --branch tauri-v2.11.3 https://github.com/tauri-apps/tauri /tmp/tauri
+          git clone --depth 1 --branch tauri-v2.13.1 https://github.com/tauri-apps/tauri /tmp/tauri
           mkdir -p android/.tauri
           cp -r /tmp/tauri/crates/tauri/mobile/android android/.tauri/tauri-api
       - name: Test and compile Kotlin sources
         run: gradle -p android testDebugUnitTest assembleDebug
+      - name: Lint the Rust bridge for Android
+        run: cargo clippy --target aarch64-linux-android -- -D warnings
 
   ios:
     runs-on: macos-latest
@@ -57,9 +63,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+          components: clippy
       - name: Provide Tauri Swift package
         run: |
-          git clone --depth 1 --branch tauri-v2.11.3 https://github.com/tauri-apps/tauri /tmp/tauri
+          git clone --depth 1 --branch tauri-v2.13.1 https://github.com/tauri-apps/tauri /tmp/tauri
           mkdir -p .tauri
           cp -r /tmp/tauri/crates/tauri/mobile/ios-api .tauri/tauri-api
       - name: Build Swift package for iOS
@@ -72,3 +79,5 @@ jobs:
       # `swift build` alone never runs it. `wry` gates `register_ios_plugin`.
       - name: Link plugin into an iOS cargo build
         run: cargo build --target aarch64-apple-ios --features tauri/wry
+      - name: Lint the Rust bridge for iOS
+        run: cargo clippy --target aarch64-apple-ios --features tauri/wry -- -D warnings

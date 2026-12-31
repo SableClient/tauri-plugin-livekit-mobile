@@ -2,11 +2,10 @@ use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Serialize};
 use tauri::{
-    ipc::{Channel, InvokeResponseBody},
+    ipc::Channel,
     plugin::{mobile::PluginInvokeError, PluginApi, PluginHandle},
     AppHandle, Runtime,
 };
-use tokio::sync::mpsc;
 
 use crate::{
     error::Error,
@@ -112,7 +111,7 @@ mod platform_commands {
 }
 
 /// Upper bound for any single native invocation, so a hung native call
-/// cannot wedge the bridge actor. Connect gets a wider bound: the native
+/// cannot leave the caller waiting. Connect gets a wider bound: the native
 /// side may surface a microphone permission prompt before the room joins.
 const NATIVE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -125,19 +124,6 @@ pub(crate) struct MobileBackend<R: Runtime> {
 impl<R: Runtime> MobileBackend<R> {
     pub(crate) fn new(handle: PluginHandle<R>) -> Self {
         Self { handle }
-    }
-
-    /// Builds the connect channel: valid snapshot events are handed straight
-    /// to the actor's unbounded internal queue; anything else is dropped.
-    pub(crate) fn native_call_event_channel(
-        sender: mpsc::UnboundedSender<NativeCallChannelEvent>,
-    ) -> Channel<NativeCallChannelEvent> {
-        Channel::new(move |body: InvokeResponseBody| {
-            if let Ok(event) = body.deserialize::<NativeCallChannelEvent>() {
-                let _ = sender.send(event);
-            }
-            Ok(())
-        })
     }
 
     /// Runs a native command with a time bound. A native rejection is
@@ -444,7 +430,7 @@ impl<R: Runtime> MobileBackend<R> {
 }
 
 /// Native connect payload: the call fields plus the Tauri channel the native
-/// room plugin uses to deliver snapshot events back into the actor.
+/// room plugin uses to deliver snapshot events to the bridge.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeConnectCallRequest<'a> {

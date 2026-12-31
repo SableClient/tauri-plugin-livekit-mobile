@@ -5,7 +5,7 @@ use tauri::{
 
 pub use models::*;
 
-mod actor;
+mod bridge;
 mod commands;
 mod error;
 #[cfg(mobile)]
@@ -14,7 +14,7 @@ mod models;
 
 pub use error::{Error, Result};
 
-use actor::NativeCallBridge;
+use bridge::NativeCallBridge;
 
 /// Extensions to [`tauri::App`], [`tauri::AppHandle`] and [`tauri::Window`] to access the native call bridge APIs.
 pub trait NativeCallExt<R: Runtime> {
@@ -72,7 +72,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             #[cfg(mobile)]
             let bridge = NativeCallBridge::new(app.clone(), mobile_backend);
             #[cfg(not(mobile))]
-            let bridge = NativeCallBridge::new(app.clone());
+            let bridge = NativeCallBridge::<R>::new();
             app.manage(bridge);
             Ok(())
         })

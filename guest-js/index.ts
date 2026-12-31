@@ -42,6 +42,8 @@ export type NativeCallEncryptionState =
   | 'missing_key'
   | 'encryption_failed'
   | 'decryption_failed'
+  /** The participant publishes media in clear in an encrypted call. */
+  | 'unencrypted'
   | 'internal_error';
 
 export type NativeCallEncryptionKeyPayload = {
@@ -191,6 +193,7 @@ export type ReportIncomingCallRequest = {
   hasVideo?: boolean;
   roomId?: string;
   expiresAtMs?: number;
+  notificationEventId?: string;
 };
 
 export type EndSystemCallRequest = {
@@ -443,6 +446,22 @@ export const setAudioInput = (request: SetAudioInputRequest): Promise<NativeCall
 export const updateCallDisplay = (request: UpdateCallDisplayRequest): Promise<NativeCallSnapshot> =>
   invoke<NativeCallSnapshot>('plugin:livekit-mobile|update_call_display', { payload: request });
 
-export const onSystemCallAction = (
+/** Calls `handler` once for every system-call action, including those queued before this call. */
+export const onSystemCallAction = async (
   handler: (action: SystemCallAction) => void
-): Promise<PluginListener> => addPluginListener('livekit-mobile', 'callkit_event', handler);
+): Promise<PluginListener> => {
+  let drained = Promise.resolve();
+  const drain = (): Promise<void> => {
+    drained = drained
+      .then(async () => {
+        for (const action of await drainPendingSystemCallActions()) handler(action);
+      })
+      .catch((error: unknown) => {
+        console.warn('[livekit-mobile] could not handle the system-call actions', error);
+      });
+    return drained;
+  };
+  const listener = await addPluginListener('livekit-mobile', 'callkit_event', () => void drain());
+  await drain();
+  return listener;
+};

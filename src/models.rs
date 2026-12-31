@@ -254,6 +254,8 @@ pub enum NativeCallEncryptionState {
     MissingKey,
     EncryptionFailed,
     DecryptionFailed,
+    /// The participant publishes media in clear in an encrypted call.
+    Unencrypted,
     #[serde(other)]
     InternalError,
 }
@@ -690,6 +692,9 @@ pub struct ReportIncomingCallRequest {
     pub room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// Carried on the call's system actions, like the VoIP push payload does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,12 +773,15 @@ pub struct SystemCallAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
     /// Carried on `Answer` so a lock-screen answer can reach the right call
-    /// without the webview, which may still be suspended. iOS retains these
-    /// from the VoIP push payload; Android does not populate them yet.
+    /// without the webview, which may still be suspended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_video: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1969,6 +1977,8 @@ mod tests {
                 muted: None,
                 room_id: None,
                 caller_name: None,
+                notification_event_id: None,
+                has_video: None,
             }),
             serde_json::json!({
                 "action": "answer",
@@ -1985,12 +1995,16 @@ mod tests {
                 muted: None,
                 room_id: Some("!room:example.org".into()),
                 caller_name: Some("Ada".into()),
+                notification_event_id: Some("$invite".into()),
+                has_video: Some(true),
             }),
             serde_json::json!({
                 "action": "answer",
                 "uuid": "3F2504E0-4F89-11D3-9A0C-0305E82C3301",
                 "roomId": "!room:example.org",
-                "callerName": "Ada"
+                "callerName": "Ada",
+                "notificationEventId": "$invite",
+                "hasVideo": true
             })
         );
 

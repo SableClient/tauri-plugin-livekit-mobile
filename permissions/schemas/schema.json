@@ -703,10 +703,10 @@
           "markdownDescription": "Registering the call with the operating system's call UI (CallKit on iOS, Telecom on Android) and answering the actions it reports back.\n#### This permission set includes:\n\n- `allow-start-system-call`\n- `allow-report-incoming-call`\n- `allow-end-system-call`\n- `allow-set-system-call-muted`\n- `allow-drain-pending-system-call-actions`\n- `allow-fulfill-answer-call`\n- `allow-fulfill-end-call`\n- `allow-report-system-call-connected`\n- `allow-update-call-display`"
         },
         {
-          "description": "Listing and selecting the call's audio output route.\n#### This permission set includes:\n\n- `allow-get-audio-routes`\n- `allow-set-audio-route`",
+          "description": "Listing and selecting the call's audio output route and input.\n#### This permission set includes:\n\n- `allow-get-audio-routes`\n- `allow-set-audio-route`\n- `allow-set-audio-input`",
           "type": "string",
           "const": "audio-routes",
-          "markdownDescription": "Listing and selecting the call's audio output route.\n#### This permission set includes:\n\n- `allow-get-audio-routes`\n- `allow-set-audio-route`"
+          "markdownDescription": "Listing and selecting the call's audio output route and input.\n#### This permission set includes:\n\n- `allow-get-audio-routes`\n- `allow-set-audio-route`\n- `allow-set-audio-input`"
         }
       ]
     }

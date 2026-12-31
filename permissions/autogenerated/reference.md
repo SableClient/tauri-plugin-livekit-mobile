@@ -924,7 +924,7 @@ Registering the call with the operating system's call UI (CallKit on iOS, Teleco
 </td>
 <td>
 
-Listing and selecting the call's audio output route.
+Listing and selecting the call's audio output route and input.
 
 </td>
 </tr>
