@@ -1769,6 +1769,7 @@ internal class NativeCallController(
                     LivekitMobileForegroundService.EXTRA_SCREEN_SHARE,
                     preferScreenShare,
                 )
+        LivekitMobileForegroundService.starts.requested()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(appContext, intent)
@@ -1777,6 +1778,7 @@ internal class NativeCallController(
                 appContext.startService(intent)
             }
         } catch (_: RuntimeException) {
+            LivekitMobileForegroundService.starts.refused()
             // startForegroundService rejects a background start with
             // ForegroundServiceStartNotAllowedException (an IllegalStateException)
             // and a missing grant with SecurityException; both are
@@ -1791,6 +1793,7 @@ internal class NativeCallController(
         incomingCallId?.let { LivekitMobileForegroundService.cancelIncomingCall(appContext, it) }
         incomingCallId = null
         presentation = NativeCallPresentation.NONE
+        if (!LivekitMobileForegroundService.starts.stop()) return
         runCatching {
             appContext.stopService(Intent(appContext, LivekitMobileForegroundService::class.java))
         }

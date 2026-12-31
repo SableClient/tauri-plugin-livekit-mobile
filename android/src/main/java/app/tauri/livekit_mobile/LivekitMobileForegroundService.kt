@@ -54,36 +54,25 @@ class LivekitMobileForegroundService : Service() {
             }
         }
 
-        val started = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var types = 0
-                if (wantsMicrophone) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                // Without this a backgrounded video call loses its capture; the
-                // caller only sets the extra once CAMERA has been granted,
-                // since an unmet precondition throws instead.
-                if (wantsCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                if (wantsPlayback) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                // Android 14+ refuses createVirtualDisplay unless this type is
-                // already foreground.
-                if (wantsScreenShare) {
-                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                }
-                // FOREGROUND_SERVICE_TYPE_PHONE_CALL for targetSdk 34+ system-call usage.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                }
-                startForeground(NOTIFICATION_ID, notification, types)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+        var types = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (wantsMicrophone) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            // Without this a backgrounded video call loses its capture; the
+            // caller only sets the extra once CAMERA has been granted,
+            // since an unmet precondition throws instead.
+            if (wantsCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (wantsPlayback) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            // Android 14+ refuses createVirtualDisplay unless this type is
+            // already foreground.
+            if (wantsScreenShare) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
-            true
-        } catch (_: SecurityException) {
-            false
-        } catch (_: IllegalArgumentException) {
-            false
-        } catch (_: IllegalStateException) {
-            false
+            // FOREGROUND_SERVICE_TYPE_PHONE_CALL for targetSdk 34+ system-call usage.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            }
         }
+        val started = foregroundTypeAttempts(types).any { enterForeground(notification, it) }
         if (started && callDirection == DIRECTION_ONGOING) {
             intent?.getStringExtra(EXTRA_INCOMING_CALL_ID)?.let { markIncomingCallConnected(this, it) }
         }
@@ -97,8 +86,25 @@ class LivekitMobileForegroundService : Service() {
             )
             stopSelfResult(startId)
         }
+        if (starts.delivered()) stopSelfResult(startId)
         return START_NOT_STICKY
     }
+
+    private fun enterForeground(notification: Notification, types: Int): Boolean =
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, types)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -264,6 +270,8 @@ class LivekitMobileForegroundService : Service() {
         private const val CHANNEL_ID_INCOMING = "livekit_mobile_incoming.v2"
         private const val NOTIFICATION_ID = 1396
         internal const val DEFAULT_RING_TIMEOUT_MS = 30_000L
+
+        internal val starts = ForegroundServiceStarts()
 
         internal fun createNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -463,3 +471,13 @@ class LivekitMobileForegroundService : Service() {
         }
     }
 }
+
+/** The microphone and camera types are refused in the background, and the call
+ * must not lose its whole service to that. */
+internal fun foregroundTypeAttempts(types: Int): List<Int> =
+    listOf(
+        types,
+        types and
+            (ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA).inv(),
+    ).distinct()
