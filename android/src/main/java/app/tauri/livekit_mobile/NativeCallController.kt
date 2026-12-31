@@ -74,7 +74,8 @@ internal class NativeCallController(
     private val appContext: Context,
     private val hasMicrophonePermission: () -> Boolean,
     private val hasCameraPermission: () -> Boolean = { false },
-    private val videoOverlay: RemoteVideoOverlays = RemoteVideoOverlays { null },
+    private val videoOverlay: RemoteVideoOverlays =
+        RemoteVideoOverlays(webViewProvider = { null }),
     private val localVideoOverlay: LocalVideoOverlay = LocalVideoOverlay { null },
     private val onCallEnded: () -> Unit = {},
 ) {

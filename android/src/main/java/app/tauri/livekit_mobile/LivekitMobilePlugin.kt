@@ -289,7 +289,10 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var hostWebView: WebView? = null
 
-    private val videoOverlay = RemoteVideoOverlays(webViewProvider = { hostWebView })
+    private val videoOverlay =
+        RemoteVideoOverlays(webViewProvider = { hostWebView }) { covered ->
+            applyPictureInPictureVideo(covered)
+        }
 
     private val localVideoOverlay = LocalVideoOverlay(webViewProvider = { hostWebView })
 
@@ -298,7 +301,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
     private var pendingScreenShareAudio = false
 
     private val pictureInPicture =
-        NativeCallPictureInPicture(activity) { active -> applyPictureInPictureMode(active) }
+        NativeCallPictureInPicture(activity) { active -> videoOverlay.setFullWindow(active) }
 
     private val controller =
         NativeCallController(
@@ -682,7 +685,8 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * Dresses the window for picture-in-picture. Remote video is drawn into a
+     * Dresses the window for picture-in-picture while a remote video covers it;
+     * without one the app itself is all there is to show. Remote video is drawn into a
      * view stacked on the WebView rather than into a system PiP surface, so the
      * PiP window would otherwise show the whole app UI shrunk down. Hiding the
      * WebView and the self-view and letting the remote tile cover the viewport
@@ -694,13 +698,10 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
      * a GONE WebView is never measured, so its bounds would freeze at the
      * pre-transition size.
      */
-    private fun applyPictureInPictureMode(active: Boolean) {
-        hostWebView?.visibility = if (active) View.INVISIBLE else View.VISIBLE
-        if (!localVideoOverlay.setHidden(active)) {
+    private fun applyPictureInPictureVideo(covered: Boolean) {
+        hostWebView?.visibility = if (covered) View.INVISIBLE else View.VISIBLE
+        if (!localVideoOverlay.setHidden(covered)) {
             localVideoOverlay.clear()
-        }
-        if (!videoOverlay.setFullWindow(active)) {
-            videoOverlay.clear()
         }
     }
 
