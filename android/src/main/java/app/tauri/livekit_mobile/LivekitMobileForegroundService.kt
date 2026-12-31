@@ -41,6 +41,7 @@ class LivekitMobileForegroundService : Service() {
         val wantsCamera = intent?.getBooleanExtra(EXTRA_CAMERA, false) ?: false
         val wantsPlayback = intent?.getBooleanExtra(EXTRA_PLAYBACK, true) ?: true
         val wantsScreenShare = intent?.getBooleanExtra(EXTRA_SCREEN_SHARE, false) ?: false
+        val connected = intent?.getBooleanExtra(EXTRA_CONNECTED, false) ?: false
 
         val notification = when (callDirection) {
             DIRECTION_INCOMING -> buildIncomingCallNotification(this, callerName, callId)
@@ -50,7 +51,7 @@ class LivekitMobileForegroundService : Service() {
         if (callDirection == DIRECTION_ONGOING) {
             intent?.getStringExtra(EXTRA_INCOMING_CALL_ID)?.let {
                 notification.extras.putString(EXTRA_CALL_ID, it)
-                notification.extras.putBoolean(EXTRA_CONNECTED, true)
+                notification.extras.putBoolean(EXTRA_CONNECTED, connected)
             }
         }
 
@@ -73,7 +74,7 @@ class LivekitMobileForegroundService : Service() {
             }
         }
         val started = foregroundTypeAttempts(types).any { enterForeground(notification, it) }
-        if (started && callDirection == DIRECTION_ONGOING) {
+        if (started && connected && callDirection == DIRECTION_ONGOING) {
             intent?.getStringExtra(EXTRA_INCOMING_CALL_ID)?.let { markIncomingCallConnected(this, it) }
         }
         if (!started) {
@@ -84,6 +85,7 @@ class LivekitMobileForegroundService : Service() {
             NativeCallActionRouter.shared.dispatch(
                 NativeCallAction(NativeCallActionKind.FOREGROUND_SERVICE_FAILED, callId),
             )
+            cancelNotification(this)
             stopSelfResult(startId)
         }
         if (starts.delivered()) stopSelfResult(startId)
@@ -328,7 +330,12 @@ class LivekitMobileForegroundService : Service() {
         ): Boolean {
             createNotificationChannels(context)
             val manager = NotificationManagerCompat.from(context)
-            if (!manager.areNotificationsEnabled()) return false
+            // Android 13 exempts the CallStyle notification of a registered call.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+                !manager.areNotificationsEnabled()
+            ) {
+                return false
+            }
             return try {
                 manager.notify(
                     NOTIFICATION_ID,
@@ -342,8 +349,12 @@ class LivekitMobileForegroundService : Service() {
             }
         }
 
-        internal fun cancelIncomingCall(context: Context, callId: String) {
+        internal fun cancelNotification(context: Context) {
             NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+        }
+
+        internal fun cancelIncomingCall(context: Context, callId: String) {
+            cancelNotification(context)
             closeIncomingCallScreen(context, callId)
         }
 
@@ -356,12 +367,6 @@ class LivekitMobileForegroundService : Service() {
         }
 
         internal fun markIncomingCallAnswered(context: Context, callId: String) {
-            val manager = context.getSystemService(NotificationManager::class.java)
-            manager.activeNotifications.firstOrNull {
-                it.id == NOTIFICATION_ID &&
-                    it.notification.extras.getString(EXTRA_CALL_ID) == callId &&
-                    it.notification.flags and Notification.FLAG_INSISTENT != 0
-            }?.let { manager.cancel(it.id) }
             context.sendBroadcast(
                 Intent(IncomingCallActivity.ACTION_ANSWERED)
                     .setPackage(context.packageName)

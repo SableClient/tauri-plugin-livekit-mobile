@@ -9,9 +9,12 @@ import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.tauri.plugin.Plugin
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -69,6 +72,20 @@ class AndroidCallControllerInstrumentedTest {
         SystemClock.sleep(RING_MS + 2_000L)
         assertEquals(AudioManager.MODE_IN_COMMUNICATION, audio.mode)
         assertTrue(expired.isEmpty())
+    }
+
+    @Test
+    fun aCallEndedBeforeTelecomTookItDoesNotStayInTelecom() {
+        val added = CompletableFuture<Boolean>()
+        val ended = CompletableFuture<Boolean>()
+        instrumentation.runOnMainSync {
+            controller.reportIncomingCall("ring", "Ada", RING_MS) { added.complete(it) }
+        }
+        instrumentation.runOnMainSync { controller.endCall("ring") { ended.complete(it) } }
+        assertTrue(ended.get(10, TimeUnit.SECONDS))
+        assertFalse(added.get(10, TimeUnit.SECONDS))
+        SystemClock.sleep(1_000)
+        assertEquals(AudioManager.MODE_NORMAL, audio.mode)
     }
 
     private fun awaitMode(mode: Int): Int {

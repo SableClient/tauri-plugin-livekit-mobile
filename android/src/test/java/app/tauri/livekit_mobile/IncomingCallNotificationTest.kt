@@ -4,18 +4,23 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -44,12 +49,47 @@ class IncomingCallNotificationTest {
     }
 
     @Test
-    fun answeringStopsOnlyTheMatchingRing() {
+    fun answeringTurnsTheRingIntoTheOngoingCallInPlace() {
         assertTrue(LivekitMobileForegroundService.postIncomingCall(context, "call", "Ada"))
-        LivekitMobileForegroundService.markIncomingCallAnswered(context, "other")
-        assertEquals(1, manager.activeNotifications.size)
+        val ring = manager.activeNotifications.single()
         LivekitMobileForegroundService.markIncomingCallAnswered(context, "call")
-        assertTrue(manager.activeNotifications.isEmpty())
+        assertEquals(1, manager.activeNotifications.size)
+
+        LivekitMobileForegroundService.starts.requested()
+        val service = Robolectric.buildService(
+            LivekitMobileForegroundService::class.java,
+            Intent()
+                .putExtra(LivekitMobileForegroundService.EXTRA_CALLER_NAME, "Ada")
+                .putExtra(LivekitMobileForegroundService.EXTRA_INCOMING_CALL_ID, "call"),
+        ).create().startCommand(0, 1).get()
+
+        val shadow = shadowOf(service)
+        assertEquals(ring.id, shadow.lastForegroundNotificationId)
+        val ongoing = shadow.lastForegroundNotification
+        assertEquals(0, ongoing.flags and Notification.FLAG_INSISTENT)
+        assertEquals("call", ongoing.extras.getString(LivekitMobileForegroundService.EXTRA_CALL_ID))
+        assertFalse(ongoing.extras.getBoolean(LivekitMobileForegroundService.EXTRA_CONNECTED))
+        assertFalse(shadow.isStoppedBySelf)
+    }
+
+    @Test
+    fun aServiceStoppedBeforeItStartedStillEntersTheForegroundFirst() {
+        LivekitMobileForegroundService.starts.requested()
+        assertFalse(LivekitMobileForegroundService.starts.stop())
+        val service = Robolectric.buildService(LivekitMobileForegroundService::class.java, Intent())
+            .create().startCommand(0, 1).get()
+        assertNotNull(shadowOf(service).lastForegroundNotification)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    @Config(sdk = [31, 34])
+    fun onlyARegisteredCallOnAndroid13RingsWithoutNotificationPermission() {
+        shadowOf(manager).setNotificationsEnabled(false)
+        assertEquals(
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+            LivekitMobileForegroundService.postIncomingCall(context, "call", "Ada"),
+        )
     }
 
     @Test

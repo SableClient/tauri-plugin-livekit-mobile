@@ -44,7 +44,9 @@ internal class AndroidCallController(
     private val appContext: Context,
     private val plugin: Plugin,
     private val onSystemDisconnect: (String) -> Unit = {},
-    private val onSystemSetInactive: () -> Unit = {},
+    private val onSystemSetInactive: (String) -> Unit = {},
+    private val onSystemMuted: (String, Boolean) -> Unit = { _, _ -> },
+    private val onAnswered: (String) -> Unit = {},
     private val onRingExpired: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -101,7 +103,7 @@ internal class AndroidCallController(
 
     /**
      * Shows an incoming call on the system UI (lock screen, notification).
-     * The caller MUST post a foreground notification within 5s.
+     * The caller MUST post the CallStyle notification within 5s of [onResult].
      */
     fun reportIncomingCall(
         callId: String,
@@ -158,6 +160,8 @@ internal class AndroidCallController(
      * looks answered, and [onResult] tells the caller which happened.
      */
     fun answerCallFromNotification(callId: String, onResult: (Boolean) -> Unit) {
+        // The tap is what allows a service start from the background.
+        onAnswered(callId)
         answerCall(callId) { answered ->
             if (answered) {
                 enqueue(SystemCallAction.answer(callId))
@@ -194,16 +198,17 @@ internal class AndroidCallController(
             return
         }
         active.ringExpiry?.cancel()
-        val control = active.control
-        if (control == null) {
-            // Still waiting on Telecom to hand us a control scope: cancelling
-            // the addCall coroutine is the only way to withdraw the call.
-            active.job?.cancel()
-            onResult(true)
-            return
-        }
         scope.launch {
-            onResult(transact { control.disconnect(DisconnectCause(cause)) })
+            // Cancelling addCall before Telecom hands over the control scope
+            // would leave the call in Telecom with nobody able to end it.
+            awaitSettled(active)
+            val control = active.control
+            if (control == null) {
+                active.job?.cancel()
+                onResult(true)
+            } else {
+                onResult(transact { control.disconnect(DisconnectCause(cause)) })
+            }
         }
     }
 
@@ -239,12 +244,11 @@ internal class AndroidCallController(
             // No hold/stream/transfer, matching the iOS call configuration.
             callCapabilities = 0,
         )
-        // Reports the outcome outside active.job: cancelling that job is how an
-        // app-side hangup withdraws a call that Telecom has not answered yet,
-        // and the caller still has to be told.
+        // Reports the outcome outside active.job, which ends with the call. A
+        // call ended before Telecom took it was never added for the caller.
         scope.launch {
             awaitSettled(active)
-            onResult(active.control != null)
+            onResult(active.control != null && activeCalls[callId] === active)
         }
         active.job = scope.launch {
             try {
@@ -252,6 +256,7 @@ internal class AndroidCallController(
                     attributes,
                     onAnswer = {
                         active.ringExpiry?.cancel()
+                        onAnswered(callId)
                         enqueue(SystemCallAction.answer(callId))
                     },
                     onDisconnect = {
@@ -264,7 +269,7 @@ internal class AndroidCallController(
                     // Nothing to restore: onSetInactive mutes into the snapshot,
                     // so the unmute is the user's, not Telecom's.
                     onSetActive = {},
-                    onSetInactive = { onSystemSetInactive() },
+                    onSetInactive = { onSystemSetInactive(callId) },
                 ) {
                     active.control = this
                     active.settled.complete(Unit)
@@ -275,6 +280,7 @@ internal class AndroidCallController(
                         isMuted.collect { muted ->
                             if (muted != reported) {
                                 reported = muted
+                                onSystemMuted(callId, muted)
                                 enqueue(SystemCallAction.mute(callId, muted))
                             }
                         }

@@ -225,6 +225,9 @@ internal class ReportIncomingCallArgs {
     var hasVideo: Boolean = false
     var roomId: String? = null
     var expiresAtMs: Long? = null
+
+    /** callId already is the notification event id here; iOS needs both. */
+    var notificationEventId: String? = null
 }
 
 @InvokeArg
@@ -313,22 +316,27 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
             videoOverlay = videoOverlay,
             localVideoOverlay = localVideoOverlay,
             // A room can also end from the far side or from Telecom, so the
-            // arm has to be dropped at the single teardown funnel, not only in
-            // the disconnect command.
-            onCallEnded = { activity.runOnUiThread { pictureInPicture.reset() } },
+            // arm and the system call have to be dropped at the single teardown
+            // funnel, not only in the disconnect command.
+            onCallEnded = { systemCallIds ->
+                systemCallIds.forEach { callController.endCall(it) }
+                activity.runOnUiThread { pictureInPicture.reset() }
+            },
         )
 
-    private val callController = AndroidCallController(
+    private val callController: AndroidCallController = AndroidCallController(
         appContext = activity.applicationContext,
         plugin = this,
         // Telecom allows 5s for a system-initiated hangup (lock screen, headset
         // button, watch, Android Auto) and JS may be suspended, so the room and
         // the foreground service have to go down here, not when JS drains.
         onSystemDisconnect = { callId ->
-            controller.disconnectActiveCall()
+            controller.disconnectSystemCall(callId)
             controller.dismissCallPresentation(callId)
         },
-        onSystemSetInactive = { controller.muteForSystemInactive() },
+        onSystemSetInactive = { callId -> controller.muteForSystemInactive(callId) },
+        onSystemMuted = { callId, muted -> controller.setSystemMuted(callId, muted) },
+        onAnswered = { callId -> controller.presentAnswered(callId) },
         onRingExpired = { callId -> controller.dismissCallPresentation(callId) },
     )
 
@@ -347,7 +355,7 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
                 }
             NativeCallActionKind.END -> {
                 callController.endCallFromNotification(action.callId)
-                controller.disconnectActiveCall()
+                controller.disconnectSystemCall(action.callId)
                 // Declining a call that never became a room leaves the ring
                 // notification behind; nothing else takes it down.
                 controller.dismissCallPresentation(action.callId)
@@ -897,13 +905,16 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
         val ringTimeoutMs = args.expiresAtMs
             ?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
             ?: LivekitMobileForegroundService.DEFAULT_RING_TIMEOUT_MS
-        if (!controller.presentIncomingCall(args.callId, callerName, ringTimeoutMs)) {
+        if (!controller.claimIncomingCall(args.callId)) {
             rejectUnavailable(invoke)
             return
         }
         callController.reportIncomingCall(args.callId, callerName, ringTimeoutMs) { added ->
-            if (!added) controller.dismissCallPresentation(args.callId)
-            settle(invoke, added)
+            val ringing =
+                added && controller.presentIncomingCall(args.callId, callerName, ringTimeoutMs)
+            if (added && !ringing) callController.endCall(args.callId)
+            if (!ringing) controller.dismissCallPresentation(args.callId)
+            settle(invoke, ringing)
         }
     }
 
@@ -1087,6 +1098,11 @@ class LivekitMobilePlugin(private val activity: Activity) : Plugin(activity) {
                     reject(pending.invoke, NativeCallWire.ERR_PERMISSION_DENIED)
                 }
         }
+    }
+
+    override fun onResume(activity: androidx.appcompat.app.AppCompatActivity) {
+        super.onResume(activity)
+        controller.refreshForegroundService()
     }
 
     override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {

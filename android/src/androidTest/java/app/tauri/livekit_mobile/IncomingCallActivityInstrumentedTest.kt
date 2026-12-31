@@ -145,7 +145,7 @@ class IncomingCallActivityInstrumentedTest {
     }
 
     @Test
-    fun aSecondIncomingCallClosesThePreviousScreen() {
+    fun aSecondIncomingCallLeavesTheFirstOneRinging() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val controller = NativeCallController(context, hasMicrophonePermission = { false })
@@ -153,18 +153,45 @@ class IncomingCallActivityInstrumentedTest {
         try {
             instrumentation.uiAutomation.executeShellCommand("input keyevent 223").close()
             SystemClock.sleep(1000)
+            assertTrue(controller.claimIncomingCall("first"))
             assertTrue(controller.presentIncomingCall("first", "First call"))
             val activity = monitor.waitForActivityWithTimeout(5000)!!
-            assertTrue(controller.presentIncomingCall("second", "Second call"))
-            val deadline = SystemClock.uptimeMillis() + 2000
-            while (!activity.isFinishing && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(20)
-            assertTrue(activity.isFinishing)
-            assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications.any {
-                it.notification.extras.getString(LivekitMobileForegroundService.EXTRA_CALL_ID) == "second"
-            })
+            assertFalse(controller.claimIncomingCall("second"))
+            assertFalse(controller.presentIncomingCall("second", "Second call"))
+            SystemClock.sleep(1000)
+            assertFalse(activity.isFinishing)
+            assertEquals(
+                listOf("first"),
+                context.getSystemService(NotificationManager::class.java).activeNotifications.mapNotNull {
+                    it.notification.extras.getString(LivekitMobileForegroundService.EXTRA_CALL_ID)
+                },
+            )
         } finally {
             controller.dispose()
             instrumentation.removeMonitor(monitor)
+        }
+    }
+
+    @Test
+    fun aCallDismissedWhileItsServiceStartsDoesNotCrashTheApp() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val activity = instrumentation.startActivitySync(
+            Intent(context, IncomingCallActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(LivekitMobileForegroundService.EXTRA_CALL_ID, "screen"),
+        )
+        val controller = NativeCallController(context, hasMicrophonePermission = { false })
+        try {
+            repeat(5) {
+                controller.presentCall("call", LivekitMobileForegroundService.DIRECTION_OUTGOING, "Ada")
+                controller.dismissCallPresentation("call")
+                SystemClock.sleep(500)
+            }
+            assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications.isEmpty())
+        } finally {
+            controller.dispose()
+            instrumentation.runOnMainSync { activity.finish() }
         }
     }
 }

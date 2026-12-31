@@ -80,7 +80,7 @@ internal class NativeCallController(
     private val videoOverlay: RemoteVideoOverlays =
         RemoteVideoOverlays(webViewProvider = { null }),
     private val localVideoOverlay: LocalVideoOverlay = LocalVideoOverlay { null },
-    private val onCallEnded: () -> Unit = {},
+    private val onCallEnded: (systemCallIds: Set<String>) -> Unit = {},
 ) {
     private val dispatcher =
         Executors.newSingleThreadExecutor { runnable ->
@@ -137,7 +137,7 @@ internal class NativeCallController(
 
     /** What the foreground-service notification currently shows. */
     private var presentation = NativeCallPresentation.NONE
-    private var incomingCallId: String? = null
+    private val ring = NativeCallRing()
 
     /** LiveKit owns the output route for the whole call. */
     @Volatile
@@ -376,7 +376,12 @@ internal class NativeCallController(
             videoPreferences = video
             participantVolumes.clear()
             channel = callChannel
-            presentation = presentation.forCall(callId)
+            presentation =
+                if (ring.answered) {
+                    presentation.ongoing().copy(callId = callId)
+                } else {
+                    presentation.forCall(callId)
+                }
             val microphonePermitted = hasMicrophonePermission()
             val callMedia = CallMedia().also { media = it }
             callMedia.microphone.want(microphoneEnabled && microphonePermitted)
@@ -497,11 +502,18 @@ internal class NativeCallController(
 
     fun cancelConnect(callId: String, invoke: Invoke) = endCall(callId, invoke)
 
-    /** Ends whatever call is live; the notification hangup button is not a
-     * command, so there is no invoke to settle. */
-    fun disconnectActiveCall() {
-        scope.launch { if (snapshot.callId != null) endLiveCall() }
+    /** Ends the live call a system surface hung up, if it is that one. A
+     * notification without an id means whatever is live. */
+    fun disconnectSystemCall(systemCallId: String) {
+        scope.launch {
+            if (snapshot.callId == null) return@launch
+            if (systemCallId.isBlank() || isSystemCall(systemCallId)) endLiveCall()
+        }
     }
+
+    /** Telecom knows an incoming call by the ring's id, which the room does not share. */
+    private fun isSystemCall(systemCallId: String): Boolean =
+        systemCallId == snapshot.callId || (ring.answered && systemCallId == ring.callId)
 
     /** Cancels any in-flight connect and tears the matching room down; safe to
      * run while a connect is suspended. Settles with an idle snapshot. */
@@ -633,10 +645,14 @@ internal class NativeCallController(
     /** Telecom deactivated the call (another call took priority): stop
      * publishing audio. There is no hold capability to restore from, so the
      * mute lands in the snapshot and the user decides when to undo it. */
-    fun muteForSystemInactive() {
+    fun muteForSystemInactive(systemCallId: String) = setSystemMuted(systemCallId, true)
+
+    fun setSystemMuted(systemCallId: String, muted: Boolean) {
         scope.launch {
             val current = media ?: return@launch
-            current.microphone.want(false)
+            if (!isSystemCall(systemCallId)) return@launch
+            if (!muted && !hasMicrophonePermission()) return@launch
+            current.microphone.want(!muted)
             settleMedia(current.microphone, null)
         }
     }
@@ -669,30 +685,47 @@ internal class NativeCallController(
         }
     }
 
+    /** Reserves the one ring there is: the notification is shared and Telecom
+     * refuses a second ringing call, so another one must not touch either. */
+    fun claimIncomingCall(callId: String): Boolean = !snapshot.isActive && ring.claim(callId)
+
+    /** Posts the ring. Telecom has to know the call first: it ignores a
+     * notification that was there before, and only a registered call may show
+     * one while notifications are denied. */
     fun presentIncomingCall(
         callId: String,
         callerName: String,
         ringTimeoutMs: Long = LivekitMobileForegroundService.DEFAULT_RING_TIMEOUT_MS,
     ): Boolean {
-        if (snapshot.isActive) return false
-        if (!LivekitMobileForegroundService.postIncomingCall(appContext, callId, callerName, ringTimeoutMs)) {
+        if (snapshot.isActive || ring.callId != callId) return false
+        if (!ring.answered &&
+            !LivekitMobileForegroundService.postIncomingCall(appContext, callId, callerName, ringTimeoutMs)
+        ) {
             return false
         }
         scope.launch {
-            if (snapshot.isActive) return@launch
-            incomingCallId?.takeIf { it != callId }?.let {
-                LivekitMobileForegroundService.closeIncomingCallScreen(appContext, it)
-            }
-            incomingCallId = callId
+            if (snapshot.isActive || ring.callId != callId) return@launch
             presentation =
                 NativeCallPresentation.announcing(
                     callId,
                     LivekitMobileForegroundService.DIRECTION_INCOMING,
                     callerName,
-                    connected = false,
+                    connected = ring.answered,
                 )
+            if (ring.answered) startCallForegroundService()
         }
         return true
+    }
+
+    /** Turns the ring into the ongoing call in place: removing the notification
+     * first would cost the call the priority Telecom granted for it. */
+    fun presentAnswered(callId: String) {
+        if (!ring.answer(callId)) return
+        scope.launch {
+            if (snapshot.isActive || presentation.callId != callId) return@launch
+            presentation = presentation.ongoing()
+            startCallForegroundService()
+        }
     }
 
     /** Drops the notification of a presented call that never became a room
@@ -701,15 +734,24 @@ internal class NativeCallController(
     fun dismissCallPresentation(callId: String) {
         scope.launch {
             LivekitMobileForegroundService.closeIncomingCallScreen(appContext, callId)
-            if (presentation.callId != callId || snapshot.isActive) return@launch
-            stopCallForegroundService()
+            if (snapshot.isActive) return@launch
+            if (presentation.callId == callId) stopCallForegroundService() else ring.release(callId)
+        }
+    }
+
+    /** The microphone and camera types can only be claimed while the app is in
+     * front, so a call answered behind the lock screen claims them here. */
+    fun refreshForegroundService() {
+        scope.launch {
+            if (snapshot.isActive || ring.answered) startCallForegroundService()
         }
     }
 
     /** Moves the notification off ringing or dialling once the room is up. */
     private fun presentOngoing() {
         val ongoing = presentation.ongoing()
-        if (ongoing == presentation) return
+        // The incoming call screen waits to be told that the call connected.
+        if (ongoing == presentation && ring.callId == null) return
         presentation = ongoing
         startCallForegroundService()
     }
@@ -1823,7 +1865,7 @@ internal class NativeCallController(
         endingKeys?.destroy()
         eglBase?.release()
         eglBase = null
-        onCallEnded()
+        onCallEnded(setOfNotNull(snapshot.callId, ring.callId))
     }
 
     private fun emitSnapshotChanged() {
@@ -1847,7 +1889,7 @@ internal class NativeCallController(
     private fun startCallForegroundService() {
         val current = media
         val wantsMicrophone =
-            current?.microphone?.desired == true || screenAudio != null
+            if (current == null) ring.answered else current.microphone.desired || screenAudio != null
         val intent =
             Intent(appContext, LivekitMobileForegroundService::class.java)
                 .putExtra(
@@ -1859,7 +1901,11 @@ internal class NativeCallController(
                     current?.camera?.desired == true && hasCameraPermission(),
                 )
                 .putExtra(LivekitMobileForegroundService.EXTRA_CALL_ID, presentation.callId)
-                .putExtra(LivekitMobileForegroundService.EXTRA_INCOMING_CALL_ID, incomingCallId)
+                .putExtra(LivekitMobileForegroundService.EXTRA_INCOMING_CALL_ID, ring.callId)
+                .putExtra(
+                    LivekitMobileForegroundService.EXTRA_CONNECTED,
+                    snapshot.connectionState == NativeCallWire.STATE_CONNECTED,
+                )
                 .putExtra(
                     LivekitMobileForegroundService.EXTRA_CALL_DIRECTION,
                     presentation.direction,
@@ -1883,6 +1929,7 @@ internal class NativeCallController(
             }
         } catch (_: RuntimeException) {
             LivekitMobileForegroundService.starts.refused()
+            if (ring.answered) LivekitMobileForegroundService.cancelNotification(appContext)
             // startForegroundService rejects a background start with
             // ForegroundServiceStartNotAllowedException (an IllegalStateException)
             // and a missing grant with SecurityException; both are
@@ -1894,8 +1941,7 @@ internal class NativeCallController(
     }
 
     private fun stopCallForegroundService() {
-        incomingCallId?.let { LivekitMobileForegroundService.cancelIncomingCall(appContext, it) }
-        incomingCallId = null
+        ring.clear()?.let { LivekitMobileForegroundService.cancelIncomingCall(appContext, it) }
         presentation = NativeCallPresentation.NONE
         if (!LivekitMobileForegroundService.starts.stop()) return
         runCatching {
