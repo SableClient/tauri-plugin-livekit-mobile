@@ -66,6 +66,17 @@ final class CallKitControllerTests: XCTestCase {
     try systemMute(uuid, false)
     try systemMute(uuid, true)
     XCTAssertEqual(drainedMutes(), [true, false, true])
+    XCTAssertTrue(controller.isMuted(callId: uuid.uuidString))
+  }
+
+  func testASystemMuteReachesTheRoom() async throws {
+    try await startConnecting(callId: "call")
+    let uuid = UUID()
+    controller.answerCall(uuid: uuid, callId: "call")
+    room.media.set(.microphone, true)
+    try systemMute(uuid, true)
+    XCTAssertFalse(room.media.requested.contains(.microphone))
+    XCTAssertEqual(AudioManager.shared.mixer.micVolume, 0)
   }
 
   func testDecliningASecondCallKeepsTheAudioOfTheFirst() async throws {

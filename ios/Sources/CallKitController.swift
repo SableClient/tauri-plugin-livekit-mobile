@@ -865,6 +865,10 @@ final class CallKitController: NSObject {
     }
   }
 
+  func isMuted(callId: String) -> Bool {
+    uuid(forCallId: callId).map(mutedCalls.contains) ?? false
+  }
+
   /// Push mute back into CallKit so the system UI stays consistent with
   /// the LiveKit publish state.
   func setMuted(
@@ -1430,6 +1434,9 @@ extension CallKitController: CXProviderDelegate {
     let isEcho = mutedCalls.contains(uuid) == action.isMuted
     if action.isMuted { mutedCalls.insert(uuid) } else { mutedCalls.remove(uuid) }
     if !isAppInitiated && !isEcho {
+      if let callId = callByUUID[uuid] {
+        roomController?.setMutedBySystem(callId: callId, muted: action.isMuted)
+      }
       publish(.mute(uuid: uuid.uuidString, muted: action.isMuted))
     }
     action.fulfill()

@@ -15,7 +15,8 @@ import WebKit
 /// `attempt` identifies the current call attempt: it is bumped whenever the
 /// attempt is replaced or torn down, so stale async work settles its invoke
 /// with `cancelled` at its next suspension point instead of mutating state
-/// that now belongs to a newer attempt.
+/// that now belongs to a newer attempt. Media commands never bump it: they
+/// record what the user wants in `media` and the room is driven towards that.
 ///
 /// All state mutations publish through `emitSnapshotChanged`, which owns the
 /// revision bump.
@@ -102,10 +103,6 @@ final class RoomController: NSObject {
   private var connectionState: BridgeConnectionState = .idle
   private var microphoneEnabled = false
   private var cameraEnabled = false
-  /// Set while this controller, not the user, muted the camera because its
-  /// capture session was interrupted. It is what tells the restore path that
-  /// the camera was on before the interruption and may be turned back on.
-  private var cameraMutedByInterruption = false
   private var screenShareEnabled = false
   private var participantCount = 0
   private var remoteParticipants: [BridgeRemoteParticipant] = []
@@ -126,11 +123,11 @@ final class RoomController: NSObject {
   private var deafened = false
   private let microphoneGainProcessor = MicrophoneGainProcessor()
   private var video: BridgeVideoPreferences?
-  private var pendingMicrophone: Bool?
-  private var pendingCamera: Bool?
-  private var pendingScreenShare: Bool?
+  var media = LocalMediaState()
+  private var mediaLanes: [LocalMedia: Task<Void, Error>] = [:]
+  private var backendLane: Task<Void, Never>?
+  private var subscriptionLane: Task<Void, Never>?
   private var screenShareAudioRequested = false
-  private var screenShareAudioEnabled = false
   private var attempt: UInt64 = 0
 
   // MARK: Remote video overlay state
@@ -213,7 +210,7 @@ final class RoomController: NSObject {
       localSpeaking: localSpeaking,
       localEncryptionState: localEncryptionState,
       deafened: deafened,
-      screenShareAudioEnabled: screenShareAudioEnabled)
+      screenShareAudioEnabled: media.sharesScreenAudio)
   }
 
   /// Publishes the current snapshot on the active call's channel and bumps
@@ -252,64 +249,51 @@ final class RoomController: NSObject {
     attempt &+= 1
     let attemptId = attempt
 
-    // Clear a leftover room from a failed attempt, if any.
-    if let staleRoom = room {
-      room = nil
-      keyProvider = nil
-      removeOverlayViews()
-      removeLocalOverlayView()
-      await Self.disconnect(takeSubscriberRooms())
-      await staleRoom.disconnect()
-      guard attemptId == attempt else {
-        rejectCancelled(invoke)
-        return
-      }
-    }
-
+    let staleRoom = room
+    let staleSubscribers = takeSubscriberRooms()
+    room = nil
     callId = args.callId
     let answered = callKitController?.adoptAnsweredCall(callId: args.callId) ?? false
     channel = args.channel
-    lastError = nil
-    microphoneEnabled = false
-    cameraEnabled = false
-    cameraMutedByInterruption = false
+    resetCallState()
     audioProcessing = args.audioProcessing?.captureOptions ?? AudioCaptureOptions()
     video = args.video
     participantVolumes.removeAll()
     screenShareVolumes.removeAll()
-    screenShareEnabled = false
-    participantCount = 0
-    remoteParticipants = []
-    localSpeaking = false
-    localEncryptionState = nil
-    encryptionStates = [:]
-    deafened = false
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    callKitController?.reclaimAudioSession()
-    endScreenShareCapture()
-    applyMicrophoneGain(1)
     applyMicrophoneGain(Self.microphoneGain(args.audioProcessing?.microphoneGain))
-    removeOverlayViews()
-    removeLocalOverlayView()
-    connectionState = .connecting
-    emitSnapshotChanged()
+    media.set(
+      .microphone,
+      args.microphoneEnabled && callKitController?.isMuted(callId: args.callId) != true)
+    applyMicrophoneVolume()
 
-    // Install all initial per-identity keys before any suspension point so
-    // rotation commands are accepted for the entire connecting phase.
+    // Installed before any suspension point so key, media and disconnect
+    // commands address this call for the entire connecting phase.
     keyIndexes = Dictionary(
       keyMaterial.map { ($0.identity, $0.keyIndex) }, uniquingKeysWith: { _, last in last })
     if !keyMaterial.isEmpty {
       keyProvider = Self.makeKeyProvider(keyMaterial: keyMaterial)
     }
+    connectionState = .connecting
+    emitSnapshotChanged()
 
-    var publishMicrophone = args.microphoneEnabled
-    if args.microphoneEnabled {
-      publishMicrophone = await Self.requestMicrophonePermission()
+    await Self.disconnect(staleSubscribers)
+    await staleRoom?.disconnect()
+    guard attemptId == attempt else {
+      rejectCancelled(invoke)
+      return
+    }
+
+    var microphoneDenied = false
+    if media.requested.contains(.microphone) {
+      let granted = await Self.requestMicrophonePermission()
       guard attemptId == attempt else {
         rejectCancelled(invoke)
         return
+      }
+      if !granted {
+        microphoneDenied = true
+        media.set(.microphone, false)
+        applyMicrophoneVolume()
       }
     }
 
@@ -366,8 +350,12 @@ final class RoomController: NSObject {
         rejectCancelled(invoke)
         return
       }
+      room = nil
       await newRoom.disconnect()
-      if room === newRoom { room = nil }
+      guard attemptId == attempt else {
+        rejectCancelled(invoke)
+        return
+      }
       if outgoingCall != nil {
         callKitController?.endCall(callId: args.callId, remoteEnded: true, reason: .failed)
       }
@@ -387,34 +375,19 @@ final class RoomController: NSObject {
     useLocalKeyIndex(in: newRoom)
     if let outgoingCall { callKitController?.reportConnected(uuid: outgoingCall) }
 
-    if args.microphoneEnabled, !publishMicrophone {
+    if microphoneDenied {
       lastError = BridgeError(.permissionDenied)
       emitSnapshotChanged()
     }
 
-    if publishMicrophone {
-      do {
-        try await newRoom.localParticipant.setMicrophone(enabled: true)
-      } catch {
-        guard attemptId == attempt else {
-          rejectCancelled(invoke)
-          return
-        }
-        // Partial success: the room stays alive; resolve the connected
-        // snapshot with the mic off and a bounded error instead of rejecting.
-        lastError = BridgeError(.mediaFailed)
-        emitSnapshotChanged()
-        invoke.resolve(snapshot())
-        return
-      }
-      guard attemptId == attempt else {
-        rejectCancelled(invoke)
-        return
-      }
-      microphoneEnabled = true
-      emitSnapshotChanged()
+    // Partial success: a microphone that cannot be published leaves the room
+    // alive with the mic off and a bounded error.
+    await settleMicrophone(
+      in: newRoom, reportsToSystem: !media.requested.contains(.microphone))
+    guard attemptId == attempt, room === newRoom else {
+      rejectCancelled(invoke)
+      return
     }
-
     invoke.resolve(snapshot())
   }
 
@@ -431,7 +404,7 @@ final class RoomController: NSObject {
   func setMicrophoneEnabled(
     callId requestedCallId: String, enabled: Bool, invoke: Invoke
   ) async {
-    guard callId == requestedCallId, let room else {
+    guard callId == requestedCallId else {
       invoke.resolve(snapshot())
       return
     }
@@ -439,70 +412,167 @@ final class RoomController: NSObject {
       reject(invoke, .invalidRequest)
       return
     }
-
-    var attemptId = attempt
-
-    if enabled {
-      let granted = await Self.requestMicrophonePermission()
-      guard attemptId == attempt else {
-        rejectCancelled(invoke)
-        return
-      }
-      guard granted else {
-        lastError = BridgeError(.permissionDenied)
-        emitSnapshotChanged()
-        reject(invoke, .permissionDenied)
-        return
-      }
-    }
-
-    if screenShareAudioEnabled {
-      AudioManager.shared.mixer.micVolume = enabled ? 1 : 0
-      microphoneEnabled = enabled
-      if let callId {
-        callKitController?.setMuted(!enabled, for: callId)
-      }
-      emitSnapshotChanged()
-      invoke.resolve(snapshot())
-      return
-    }
-
-    if connectionState == .reconnecting {
-      pendingMicrophone = enabled
-      microphoneEnabled = enabled
-      emitSnapshotChanged()
-      invoke.resolve(snapshot())
-      return
-    }
-
-    attempt &+= 1
-    attemptId = attempt
-
-    do {
-      if enabled { AudioManager.shared.mixer.micVolume = 1 }
-      try await room.localParticipant.setMicrophone(enabled: enabled)
-    } catch {
-      guard attemptId == attempt else {
-        rejectCancelled(invoke)
-        return
-      }
-      lastError = BridgeError(.mediaFailed)
-      emitSnapshotChanged()
-      reject(invoke, .mediaFailed)
-      return
-    }
+    let attemptId = attempt
+    let failure = await requestMicrophone(enabled)
     guard attemptId == attempt else {
       rejectCancelled(invoke)
       return
     }
-
-    microphoneEnabled = enabled
-    // Push mute state back to CallKit so the system UI stays consistent.
-    if let callId {
-      callKitController?.setMuted(!enabled, for: callId)
+    if let failure {
+      reject(invoke, failure)
+    } else {
+      invoke.resolve(snapshot())
     }
+  }
+
+  /// The system call UI already shows the new state, so only a refused unmute
+  /// is reported back to it.
+  func setMutedBySystem(callId requestedCallId: String, muted: Bool) {
+    guard callId == requestedCallId, Self.acceptsMediaToggle(connectionState) else { return }
+    if muted {
+      _ = media.beginRequest(.microphone)
+      media.set(.microphone, false)
+      applyMicrophoneVolume()
+      microphoneEnabled = false
+      emitSnapshotChanged()
+      guard let room else { return }
+      Task { await settleMicrophone(in: room, reportsToSystem: false) }
+    } else {
+      Task { _ = await requestMicrophone(true, reportsToSystem: false) }
+    }
+  }
+
+  private func requestMicrophone(
+    _ enabled: Bool, reportsToSystem: Bool = true
+  ) async -> BridgeFailureCode? {
+    let request = media.beginRequest(.microphone)
+    let attemptId = attempt
+    if enabled {
+      let granted = await Self.requestMicrophonePermission()
+      guard attemptId == attempt, media.isLatest(request, for: .microphone) else { return nil }
+      guard granted else {
+        lastError = BridgeError(.permissionDenied)
+        emitSnapshotChanged()
+        reportMicrophoneToSystem()
+        return .permissionDenied
+      }
+    }
+    media.set(.microphone, enabled)
+    applyMicrophoneVolume()
+    if !enabled || connectionState != .connected {
+      microphoneEnabled = enabled
+      emitSnapshotChanged()
+    }
+    guard let room else {
+      if reportsToSystem { reportMicrophoneToSystem() }
+      return nil
+    }
+    return await settleMicrophone(in: room, reportsToSystem: reportsToSystem)
+  }
+
+  /// The mixer silences the microphone at once, whatever the track is doing;
+  /// the track's own mute state follows for the other participants.
+  private func applyMicrophoneVolume() {
+    AudioManager.shared.mixer.micVolume = media.microphoneVolume
+  }
+
+  private func reportMicrophoneToSystem() {
+    guard let callId else { return }
+    callKitController?.setMuted(!media.requested.contains(.microphone), for: callId)
+  }
+
+  @discardableResult
+  private func settleMicrophone(
+    in room: Room, reportsToSystem: Bool = true
+  ) async -> BridgeFailureCode? {
+    let request = media.latestRequest(.microphone)
+    var failure: BridgeFailureCode?
+    do {
+      try await settle(.microphone, in: room)
+    } catch {
+      guard room === self.room, media.isLatest(request, for: .microphone),
+        media.requested.contains(.microphone)
+      else { return nil }
+      failure = .mediaFailed
+      lastError = BridgeError(.mediaFailed)
+      media.set(.microphone, false)
+      applyMicrophoneVolume()
+    }
+    guard room === self.room, media.isLatest(request, for: .microphone) else { return nil }
+    microphoneEnabled = media.requested.contains(.microphone)
+    if reportsToSystem || failure != nil { reportMicrophoneToSystem() }
     emitSnapshotChanged()
-    invoke.resolve(snapshot())
+    return failure
+  }
+
+  /// Applies the latest request for `kind`. One operation per kind runs at a
+  /// time and each reads the wanted state when it starts, so the last request
+  /// always decides.
+  private func settle(_ kind: LocalMedia, in room: Room) async throws {
+    let previous = mediaLanes[kind]
+    let lane = Task { @MainActor in
+      _ = await previous?.result
+      guard room === self.room else { return }
+      switch kind {
+      case .microphone: try await applyMicrophone(in: room)
+      case .camera: try await applyCamera(in: room)
+      case .screenShare: try await applyScreenShare(in: room)
+      }
+    }
+    mediaLanes[kind] = lane
+    try await lane.value
+  }
+
+  private func applyMicrophone(in room: Room) async throws {
+    let publication = room.localParticipant.localAudioTracks.first { $0.source == .microphone }
+    if let publication {
+      if media.publishes(.microphone) {
+        try await publication.unmute()
+      } else {
+        try await publication.mute()
+      }
+    } else if media.publishes(.microphone) {
+      guard connectionState == .connected else {
+        media.publishOnceConnected(.microphone)
+        return
+      }
+      try await room.localParticipant.setMicrophone(enabled: true)
+    }
+  }
+
+  /// Applies what could not be applied while the room was not connected.
+  private func settleAfterConnecting(in room: Room) async {
+    var failed = false
+    for kind in media.takeUnsettled() {
+      if kind == .microphone {
+        await settleMicrophone(in: room, reportsToSystem: false)
+        continue
+      }
+      do {
+        try await settle(kind, in: room)
+      } catch {
+        guard room === self.room else { return }
+        guard media.publishes(kind) else { continue }
+        media.set(kind, false)
+        failed = true
+      }
+    }
+    guard room === self.room else { return }
+    publishLocalVideoState(in: room)
+    if failed {
+      lastError = BridgeError(.mediaFailed)
+      emitSnapshotChanged()
+    }
+  }
+
+  private func publishLocalVideoState(in room: Room) {
+    let camera = media.publishes(.camera)
+    let screenShare = room.localParticipant.isScreenShareEnabled()
+    callKitController?.setCameraActive(media.requested.contains(.camera))
+    guard camera != cameraEnabled || screenShare != screenShareEnabled else { return }
+    cameraEnabled = camera
+    screenShareEnabled = screenShare
+    emitSnapshotChanged()
   }
 
   /// Records the processing for later captures and pushes it to a live
@@ -587,19 +657,23 @@ final class RoomController: NSObject {
     self.deafened = deafened
     applyParticipantVolumes()
     for room in callRooms {
-      applyDeafened(in: room, force: true)
+      applySubscriptions(in: room, force: true)
     }
     emitSnapshotChanged()
     invoke.resolve(snapshot())
   }
 
-  private func applyDeafened(in room: Room, force: Bool = false) {
+  private func applySubscriptions(in room: Room, force: Bool = false) {
     guard deafened || force else { return }
-    let subscribed = !deafened
-    for participant in room.remoteParticipants.values {
-      for case let publication as RemoteTrackPublication in participant.trackPublications.values
-      where publication.kind == .audio {
-        Task { try? await publication.set(subscribed: subscribed) }
+    let previous = subscriptionLane
+    subscriptionLane = Task {
+      await previous?.value
+      for participant in room.remoteParticipants.values {
+        for case let publication as RemoteTrackPublication in participant.trackPublications.values
+        where publication.kind == .audio {
+          guard callRooms.contains(where: { $0 === room }) else { return }
+          try? await publication.set(subscribed: !deafened)
+        }
       }
     }
   }
@@ -607,7 +681,7 @@ final class RoomController: NSObject {
   func setCameraEnabled(
     callId requestedCallId: String, enabled: Bool, invoke: Invoke
   ) async {
-    guard callId == requestedCallId, let room else {
+    guard callId == requestedCallId else {
       invoke.resolve(snapshot())
       return
     }
@@ -615,13 +689,17 @@ final class RoomController: NSObject {
       reject(invoke, .invalidRequest)
       return
     }
-
-    var attemptId = attempt
+    let request = media.beginRequest(.camera)
+    let attemptId = attempt
 
     if enabled {
       let granted = await Self.requestCameraPermission()
       guard attemptId == attempt else {
         rejectCancelled(invoke)
+        return
+      }
+      guard media.isLatest(request, for: .camera) else {
+        invoke.resolve(snapshot())
         return
       }
       guard granted else {
@@ -632,111 +710,106 @@ final class RoomController: NSObject {
       }
     }
 
-    if connectionState == .reconnecting {
-      pendingCamera = enabled
+    media.set(.camera, enabled)
+    if !enabled || connectionState != .connected {
       cameraEnabled = enabled
       emitSnapshotChanged()
-      invoke.resolve(snapshot())
-      return
     }
 
-    attempt &+= 1
-    attemptId = attempt
-
     do {
-      try await applyCamera(enabled, in: room)
+      if let room {
+        try await settle(.camera, in: room)
+      } else if enabled {
+        media.publishOnceConnected(.camera)
+      }
     } catch {
       guard attemptId == attempt else {
         rejectCancelled(invoke)
         return
       }
-      lastError = BridgeError(.mediaFailed)
-      emitSnapshotChanged()
-      reject(invoke, .mediaFailed)
-      return
+      if media.isLatest(request, for: .camera) {
+        media.set(.camera, false)
+        cameraEnabled = false
+        callKitController?.setCameraActive(false)
+        lastError = BridgeError(.mediaFailed)
+        emitSnapshotChanged()
+        reject(invoke, .mediaFailed)
+        return
+      }
     }
     guard attemptId == attempt else {
       rejectCancelled(invoke)
       return
     }
-
-    cameraEnabled = enabled
-    callKitController?.setCameraActive(enabled)
-
-    if enabled { Self.enableMultitaskingCameraAccess(in: room) }
-
-    emitSnapshotChanged()
+    if media.isLatest(request, for: .camera) {
+      cameraEnabled = media.publishes(.camera)
+      callKitController?.setCameraActive(enabled)
+      emitSnapshotChanged()
+    }
     invoke.resolve(snapshot())
   }
 
-  private func applyCamera(_ enabled: Bool, in room: Room) async throws {
-    if enabled {
-      try await publishVideo(.camera, in: room)
-    } else {
-      try await room.localParticipant.setCamera(enabled: false)
-    }
-    if !enabled, let publication = Self.cameraPublication(in: room) {
+  private func applyCamera(in room: Room) async throws {
+    let publication = Self.cameraPublication(in: room)
+    guard media.requested.contains(.camera) else {
+      guard let publication else { return }
+      try await publication.mute()
       // Stopping capture alone can keep the hardware session alive;
       // unpublishing guarantees the camera is released.
+      guard connectionState == .connected else { return }
       try await room.localParticipant.unpublish(publication: publication)
+      return
     }
+    if media.cameraInterrupted {
+      try await publication?.mute()
+      return
+    }
+    if let publication {
+      try await publication.unmute()
+    } else {
+      guard connectionState == .connected else {
+        media.publishOnceConnected(.camera)
+        return
+      }
+      try await publishVideo(.camera, in: room)
+    }
+    // The capturer reconfigures its session on every start.
+    Self.enableMultitaskingCameraAccess(in: room)
   }
 
-  private func applyScreenShare(_ enabled: Bool, in room: Room) async throws {
-    if enabled, Self.usesBroadcastExtension {
-      if BroadcastManager.shared.isBroadcasting {
-        await handleBroadcast(true)
-      } else {
-        BroadcastManager.shared.requestActivation()
-      }
-    } else if enabled {
-      try await publishVideo(.screenShareVideo, in: room)
-      Self.screenSharePublication(in: room).flatMap { $0.track as? LocalVideoTrack }?
-        .capturer.add(delegate: self)
-      await startScreenAudio(in: room)
-    } else {
+  private func applyScreenShare(in room: Room) async throws {
+    guard media.requested.contains(.screenShare) else {
       if Self.usesBroadcastExtension, BroadcastManager.shared.isBroadcasting {
         BroadcastManager.shared.requestStop()
       }
-      try await room.localParticipant.setScreenShare(enabled: false)
+      if connectionState == .connected, let publication = Self.screenSharePublication(in: room) {
+        try await room.localParticipant.unpublish(publication: publication)
+      }
       await stopScreenAudio(in: room)
+      return
     }
-  }
-
-  private var hasPendingMedia: Bool {
-    pendingMicrophone != nil || pendingCamera != nil || pendingScreenShare != nil
-  }
-
-  private func flushPendingMedia(in room: Room) async {
-    let microphone = pendingMicrophone
-    let camera = pendingCamera
-    let screenShare = pendingScreenShare
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    var failed = false
-    if let microphone {
-      do { try await room.localParticipant.setMicrophone(enabled: microphone) } catch { failed = true }
+    if Self.usesBroadcastExtension, !BroadcastManager.shared.isBroadcasting {
+      BroadcastManager.shared.requestActivation()
+      return
     }
-    if let camera {
-      do { try await applyCamera(camera, in: room) } catch { failed = true }
+    guard !room.localParticipant.isScreenShareEnabled() else { return }
+    guard connectionState == .connected else {
+      media.publishOnceConnected(.screenShare)
+      return
     }
-    if let screenShare {
-      do { try await applyScreenShare(screenShare, in: room) } catch { failed = true }
+    if Self.usesBroadcastExtension {
+      do {
+        try await publishBroadcast(in: room)
+      } catch {
+        BroadcastManager.shared.requestStop()
+        throw error
+      }
+    } else {
+      try await publishVideo(.screenShareVideo, in: room)
+      Self.screenSharePublication(in: room).flatMap { $0.track as? LocalVideoTrack }?
+        .capturer.add(delegate: self)
     }
-    guard room === self.room, connectionState == .connected else { return }
-    microphoneEnabled = room.localParticipant.isMicrophoneEnabled()
-    cameraEnabled = room.localParticipant.isCameraEnabled()
-    screenShareEnabled = room.localParticipant.isScreenShareEnabled()
-    if let callId, microphone != nil {
-      callKitController?.setMuted(!microphoneEnabled, for: callId)
-    }
-    if camera != nil {
-      callKitController?.setCameraActive(cameraEnabled)
-      if cameraEnabled { Self.enableMultitaskingCameraAccess(in: room) }
-    }
-    if failed { lastError = BridgeError(.mediaFailed) }
-    emitSnapshotChanged()
+    await startScreenAudio(in: room)
   }
 
   func switchCamera(callId requestedCallId: String, invoke: Invoke) async {
@@ -749,7 +822,6 @@ final class RoomController: NSObject {
       return
     }
 
-    attempt &+= 1
     let attemptId = attempt
 
     guard let capturer = Self.cameraCapturer(in: room) else {
@@ -782,7 +854,7 @@ final class RoomController: NSObject {
   func setScreenShareEnabled(
     callId requestedCallId: String, enabled: Bool, audio: Bool, invoke: Invoke
   ) async {
-    guard callId == requestedCallId, let room else {
+    guard callId == requestedCallId else {
       invoke.resolve(snapshot())
       return
     }
@@ -790,80 +862,82 @@ final class RoomController: NSObject {
       reject(invoke, .invalidRequest)
       return
     }
-
-    var attemptId = attempt
-
+    let request = media.beginRequest(.screenShare)
+    let attemptId = attempt
     if enabled { screenShareAudioRequested = audio && Self.capturesSystemScreen }
+    media.set(.screenShare, enabled)
 
-    if connectionState == .reconnecting {
-      pendingScreenShare = enabled
-      screenShareEnabled = enabled
-      emitSnapshotChanged()
-      invoke.resolve(snapshot())
-      return
-    }
-
-    attempt &+= 1
-    attemptId = attempt
-
-    do {
-      try await applyScreenShare(enabled, in: room)
-    } catch let error as LiveKitError where error.type == .cancelled {
-      invoke.resolve(snapshot())
-      return
-    } catch {
-      guard attemptId == attempt else {
-        rejectCancelled(invoke)
-        return
+    var failure: Error?
+    if let room {
+      do {
+        // The SDK cancels its pending content picker here, which would
+        // otherwise hold the lane until the user answers it.
+        if !enabled { _ = try? await room.localParticipant.setScreenShare(enabled: false) }
+        try await settle(.screenShare, in: room)
+      } catch {
+        failure = error
       }
-      lastError = BridgeError(.mediaFailed)
-      emitSnapshotChanged()
-      reject(invoke, .mediaFailed)
-      return
+    } else if enabled {
+      media.publishOnceConnected(.screenShare)
     }
     guard attemptId == attempt else {
       rejectCancelled(invoke)
       return
     }
-
-    screenShareEnabled = room.localParticipant.isScreenShareEnabled()
+    guard media.isLatest(request, for: .screenShare) else {
+      invoke.resolve(snapshot())
+      return
+    }
+    screenShareEnabled = self.room?.localParticipant.isScreenShareEnabled() ?? false
+    if let failure {
+      media.set(.screenShare, false)
+      if (failure as? LiveKitError)?.type != .cancelled {
+        lastError = BridgeError(.mediaFailed)
+        emitSnapshotChanged()
+        reject(invoke, .mediaFailed)
+        return
+      }
+    }
     emitSnapshotChanged()
     invoke.resolve(snapshot())
   }
 
+  /// The system starts and stops a broadcast on its own, so its state is the
+  /// request.
   private func handleBroadcast(_ isBroadcasting: Bool) async {
-    guard let room, connectionState == .connected else { return }
-    if isBroadcasting {
-      guard !room.localParticipant.isScreenShareEnabled() else { return }
-      let track = await LocalVideoTrack.createBroadcastScreenCapturerTrack(
-        options: Self.screenShareCaptureOptions(
-          video?.screen, display: Self.displayPixels, appAudio: screenShareAudioRequested))
-      do {
-        do {
-          try await room.localParticipant.publish(
-            videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: true))
-        } catch let error as LiveKitError where error.type == .codecNotSupported {
-          try await room.localParticipant.publish(
-            videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: false))
-        }
-      } catch {
-        BroadcastManager.shared.requestStop()
-        guard room === self.room else { return }
-        lastError = BridgeError(.mediaFailed)
-        emitSnapshotChanged()
-        return
-      }
-      guard room === self.room else { return }
-      await startScreenAudio(in: room)
-    } else {
-      if let publication = Self.screenSharePublication(in: room) {
-        try? await room.localParticipant.unpublish(publication: publication)
-      }
-      guard room === self.room else { return }
-      await stopScreenAudio(in: room)
+    guard Self.acceptsMediaToggle(connectionState) else { return }
+    let request = media.beginRequest(.screenShare)
+    media.set(.screenShare, isBroadcasting)
+    guard let room else {
+      if isBroadcasting { media.publishOnceConnected(.screenShare) }
+      return
+    }
+    var failed = false
+    do {
+      try await settle(.screenShare, in: room)
+    } catch {
+      failed = true
+    }
+    guard room === self.room, media.isLatest(request, for: .screenShare) else { return }
+    if failed {
+      media.set(.screenShare, false)
+      lastError = BridgeError(.mediaFailed)
     }
     screenShareEnabled = room.localParticipant.isScreenShareEnabled()
     emitSnapshotChanged()
+  }
+
+  private func publishBroadcast(in room: Room) async throws {
+    let track = await LocalVideoTrack.createBroadcastScreenCapturerTrack(
+      options: Self.screenShareCaptureOptions(
+        video?.screen, display: Self.displayPixels, appAudio: screenShareAudioRequested))
+    do {
+      try await room.localParticipant.publish(
+        videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: true))
+    } catch let error as LiveKitError where error.type == .codecNotSupported {
+      try await room.localParticipant.publish(
+        videoTrack: track, options: Self.videoPublishOptions(video?.screen, codec: false))
+    }
   }
 
   nonisolated static func screenSharePublication(in room: Room) -> LocalTrackPublication? {
@@ -874,42 +948,35 @@ final class RoomController: NSObject {
     guard let room, let publication = Self.screenSharePublication(in: room),
       (publication.track as? LocalVideoTrack)?.capturer === capturer
     else { return }
-    try? await room.localParticipant.unpublish(publication: publication)
+    _ = media.beginRequest(.screenShare)
+    media.set(.screenShare, false)
+    try? await settle(.screenShare, in: room)
     guard room === self.room else { return }
-    await stopScreenAudio(in: room)
-    screenShareEnabled = room.localParticipant.isScreenShareEnabled()
-    emitSnapshotChanged()
+    publishLocalVideoState(in: room)
   }
 
   private func startScreenAudio(in room: Room) async {
-    guard screenShareAudioRequested, !screenShareAudioEnabled,
+    guard screenShareAudioRequested, !media.sharesScreenAudio,
       room.localParticipant.isScreenShareEnabled(),
       await Self.requestMicrophonePermission(), room === self.room
     else { return }
-    if !microphoneEnabled {
-      AudioManager.shared.mixer.micVolume = 0
-      _ = try? await room.localParticipant.setMicrophone(enabled: true)
-    }
+    media.sharesScreenAudio = true
+    try? await settle(.microphone, in: room)
     guard room === self.room else { return }
-    screenShareAudioEnabled = room.localParticipant.isMicrophoneEnabled()
-    if !screenShareAudioEnabled { AudioManager.shared.mixer.micVolume = 1 }
+    media.sharesScreenAudio = room.localParticipant.isMicrophoneEnabled()
   }
 
   private func stopScreenAudio(in room: Room) async {
-    guard screenShareAudioEnabled else { return }
-    screenShareAudioEnabled = false
-    if !microphoneEnabled {
-      _ = try? await room.localParticipant.setMicrophone(enabled: false)
-    }
-    if microphoneEnabled || !room.localParticipant.isMicrophoneEnabled() {
-      AudioManager.shared.mixer.micVolume = 1
-    }
+    guard media.sharesScreenAudio else { return }
+    media.sharesScreenAudio = false
+    try? await settle(.microphone, in: room)
   }
 
   private func endScreenShareCapture() {
     screenShareAudioRequested = false
-    screenShareAudioEnabled = false
-    AudioManager.shared.mixer.micVolume = 1
+    media.sharesScreenAudio = false
+    media.set(.screenShare, false)
+    screenShareEnabled = false
     if Self.usesBroadcastExtension, BroadcastManager.shared.isBroadcasting {
       BroadcastManager.shared.requestStop()
     }
@@ -1176,6 +1243,20 @@ final class RoomController: NSObject {
     callId requestedCallId: String, publisherId: String, backends: [BackendArgs],
     invoke: Invoke
   ) async {
+    let previous = backendLane
+    let lane = Task { @MainActor in
+      await previous?.value
+      await applyBackends(
+        callId: requestedCallId, publisherId: publisherId, backends: backends, invoke: invoke)
+    }
+    backendLane = lane
+    await lane.value
+  }
+
+  private func applyBackends(
+    callId requestedCallId: String, publisherId: String, backends: [BackendArgs],
+    invoke: Invoke
+  ) async {
     guard callId == requestedCallId, room != nil else {
       invoke.resolve(snapshot())
       return
@@ -1233,7 +1314,7 @@ final class RoomController: NSObject {
         return
       }
       subscriberRooms[backend.id] = newRoom
-      applyDeafened(in: newRoom)
+      applySubscriptions(in: newRoom)
       applyParticipantVolumes()
       refreshCallParticipants(force: true)
     }
@@ -1241,10 +1322,7 @@ final class RoomController: NSObject {
 
   private func movePublisher(to backend: BackendArgs, invoke: Invoke) async -> Bool {
     guard let oldRoom = room else { return false }
-    attempt &+= 1
     let attemptId = attempt
-    let microphoneWasEnabled = microphoneEnabled
-    let cameraWasEnabled = cameraEnabled
 
     let newRoom = Room(
       delegate: self,
@@ -1253,9 +1331,15 @@ final class RoomController: NSObject {
         audioProcessing: audioProcessing, video: video,
         display: Self.displayPixels))
     room = newRoom
+    mediaLanes = [:]
     endScreenShareCapture()
+    media.publishAllOnceConnected()
     applyConnectionState(.reconnecting)
     await oldRoom.disconnect()
+    guard attemptId == attempt, room === newRoom else {
+      rejectCancelled(invoke)
+      return false
+    }
 
     do {
       try await newRoom.connect(
@@ -1276,21 +1360,7 @@ final class RoomController: NSObject {
     }
     publisherUrl = backend.url
     applyConnectionState(.connected, from: newRoom)
-
-    if microphoneWasEnabled {
-      _ = try? await newRoom.localParticipant.setMicrophone(enabled: true)
-    }
-    if cameraWasEnabled {
-      _ = try? await publishVideo(.camera, in: newRoom)
-    }
-    guard attemptId == attempt, room === newRoom else {
-      rejectCancelled(invoke)
-      return false
-    }
-    microphoneEnabled = newRoom.localParticipant.isMicrophoneEnabled()
-    cameraEnabled = newRoom.localParticipant.isCameraEnabled()
-    screenShareEnabled = false
-    emitSnapshotChanged()
+    useLocalKeyIndex(in: newRoom)
     return true
   }
 
@@ -1695,11 +1765,40 @@ final class RoomController: NSObject {
     view.isHidden = !localClipVisible
   }
 
+  /// Clears everything that belongs to one call. The microphone volume drops to
+  /// zero with it, so nothing is captured while the room is still closing.
+  private func resetCallState() {
+    pipEnabled = false
+    microphoneEnabled = false
+    cameraEnabled = false
+    screenShareEnabled = false
+    participantCount = 0
+    remoteParticipants = []
+    keyProvider = nil
+    keyIndexes = [:]
+    lastError = nil
+    localConnectionQuality = nil
+    localSpeaking = false
+    localEncryptionState = nil
+    encryptionStates = [:]
+    deafened = false
+    media = LocalMediaState()
+    mediaLanes = [:]
+    applyMicrophoneVolume()
+    applyMicrophoneGain(1)
+    endScreenShareCapture()
+    callKitController?.setCameraActive(false)
+    callKitController?.reclaimAudioSession()
+    AudioManager.shared.audioSession.isSpeakerOutputPreferred = true
+    removeOverlayViews()
+    removeLocalOverlayView()
+    if #available(iOS 15.0, *) { stopPiP() }
+  }
+
   /// Silent teardown for plugin deinit; bumps the attempt identity so
   /// in-flight work settles with `cancelled`.
   func tearDown() async {
     attempt &+= 1
-    pipEnabled = false
     let roomToClose = room
     let subscribers = takeSubscriberRooms()
     room = nil
@@ -1707,33 +1806,9 @@ final class RoomController: NSObject {
     if let callId { callKitController?.endCall(callId: callId, remoteEnded: true) }
     callId = nil
     connectionState = .idle
-    microphoneEnabled = false
-    cameraEnabled = false
-    cameraMutedByInterruption = false
-    screenShareEnabled = false
-    callKitController?.setCameraActive(false)
-    participantCount = 0
-    remoteParticipants = []
-    keyProvider = nil
-    lastError = nil
-    localConnectionQuality = nil
-    localSpeaking = false
-    localEncryptionState = nil
-    encryptionStates = [:]
-    deafened = false
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    callKitController?.reclaimAudioSession()
-    endScreenShareCapture()
-    applyMicrophoneGain(1)
-    removeOverlayViews()
-    removeLocalOverlayView()
-    if #available(iOS 15.0, *) { stopPiP() }
+    resetCallState()
     await Self.disconnect(subscribers)
-    if let roomToClose {
-      await roomToClose.disconnect()
-    }
+    await roomToClose?.disconnect()
   }
 
   // MARK: - Native Picture-in-Picture (iOS 15+)
@@ -1881,46 +1956,21 @@ final class RoomController: NSObject {
   /// outgoing channel, and closes the room.
   private func clearCurrentCall(endSystemCall: Bool) async {
     attempt &+= 1
-    pipEnabled = false
 
     let roomToClose = room
     let subscribers = takeSubscriberRooms()
     room = nil
     connectionState = .idle
-    microphoneEnabled = false
-    cameraEnabled = false
-    cameraMutedByInterruption = false
-    screenShareEnabled = false
-    callKitController?.setCameraActive(false)
-    participantCount = 0
-    remoteParticipants = []
-    keyProvider = nil
-    lastError = nil
-    localConnectionQuality = nil
-    localSpeaking = false
-    localEncryptionState = nil
-    encryptionStates = [:]
-    deafened = false
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    callKitController?.reclaimAudioSession()
-    endScreenShareCapture()
-    applyMicrophoneGain(1)
+    resetCallState()
     if endSystemCall, let callId {
       callKitController?.endCall(callId: callId, remoteEnded: false)
     }
     callId = nil
-    removeOverlayViews()
-    removeLocalOverlayView()
-    if #available(iOS 15.0, *) { stopPiP() }
     emitSnapshotChanged()
     channel = nil
 
     await Self.disconnect(subscribers)
-    if let roomToClose {
-      await roomToClose.disconnect()
-    }
+    await roomToClose?.disconnect()
     callKitController?.refreshRegion()
   }
 
@@ -1930,46 +1980,22 @@ final class RoomController: NSObject {
     guard connectionState != newState else { return }
     connectionState = newState
     if newState == .connected, let room {
-      if !screenShareAudioEnabled {
-        microphoneEnabled = pendingMicrophone ?? room.localParticipant.isMicrophoneEnabled()
-      }
-      cameraEnabled = pendingCamera ?? room.localParticipant.isCameraEnabled()
-      screenShareEnabled = pendingScreenShare ?? room.localParticipant.isScreenShareEnabled()
       remoteParticipants = projectCallParticipants()
       participantCount = remoteParticipants.count
       localSpeaking = room.localParticipant.isSpeaking
       localEncryptionState = Self.encryptionState(of: room.localParticipant, in: encryptionStates)
-      applyDeafened(in: room)
+      applySubscriptions(in: room)
+      Task { await settleAfterConnecting(in: room) }
     }
     emitSnapshotChanged()
-    if newState == .connected, let room, hasPendingMedia {
-      Task { await flushPendingMedia(in: room) }
-    }
   }
 
   private func failConnect(_ invoke: Invoke, error: BridgeError) {
     let subscribers = takeSubscriberRooms()
     Task { await Self.disconnect(subscribers) }
     connectionState = .failed
-    microphoneEnabled = false
-    cameraEnabled = false
-    cameraMutedByInterruption = false
-    screenShareEnabled = false
-    participantCount = 0
-    remoteParticipants = []
-    keyProvider = nil
+    resetCallState()
     lastError = error
-    localConnectionQuality = nil
-    localSpeaking = false
-    localEncryptionState = nil
-    encryptionStates = [:]
-    deafened = false
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    callKitController?.reclaimAudioSession()
-    endScreenShareCapture()
-    applyMicrophoneGain(1)
     emitSnapshotChanged()
     invoke.reject(error.message, code: error.code.rawValue)
   }
@@ -2167,54 +2193,32 @@ final class RoomController: NSObject {
     {
       return
     }
-    guard cameraEnabled, !cameraMutedByInterruption, let room,
-      let publication = Self.cameraPublication(in: room)
-    else { return }
-
-    let attemptId = attempt
+    guard media.publishes(.camera), let room else { return }
+    media.cameraInterrupted = true
     do {
-      try await publication.mute()
+      try await settle(.camera, in: room)
     } catch {
       logRoom("Failed to mute the interrupted camera")
-      return
     }
-    // Not an attempt of its own: a background event must not cancel the
-    // in-flight command lane, only stand down when one has moved on.
-    guard attemptId == attempt, room === self.room else { return }
-
-    cameraMutedByInterruption = true
-    cameraEnabled = false
-    emitSnapshotChanged()
+    guard room === self.room else { return }
+    publishLocalVideoState(in: room)
   }
 
-  /// Unmutes only a camera this controller muted itself, so a user who had the
-  /// camera off keeps it off. Unmuting restarts the capture session that
-  /// muting stopped. Any other state (no call, the camera unpublished or
-  /// already unmuted meanwhile) means the recorded mute no longer describes
-  /// anything and is forgotten.
+  /// Turns the camera back on after an interruption, unless the user turned it
+  /// off meanwhile. A full reconnect drops a muted track, so the camera is
+  /// published again when its publication is gone.
   private func restoreCameraAfterInterruption() async {
-    guard cameraMutedByInterruption, let room,
-      let publication = Self.cameraPublication(in: room), publication.isMuted
-    else {
-      cameraMutedByInterruption = false
-      return
-    }
-
-    let attemptId = attempt
+    guard media.cameraInterrupted, let room else { return }
+    media.cameraInterrupted = false
     do {
-      try await publication.unmute()
+      try await settle(.camera, in: room)
     } catch {
       logRoom("Failed to restore the camera after the interruption")
-      return
+      guard room === self.room else { return }
+      media.cameraInterrupted = media.requested.contains(.camera)
     }
-    guard attemptId == attempt, room === self.room else { return }
-
-    cameraMutedByInterruption = false
-    cameraEnabled = true
-    // The capturer reconfigures its session on restart, so re-assert
-    // multitasking access exactly as the enable command does.
-    Self.enableMultitaskingCameraAccess(in: room)
-    emitSnapshotChanged()
+    guard room === self.room else { return }
+    publishLocalVideoState(in: room)
   }
 
   // MARK: - Media permissions
@@ -2316,6 +2320,7 @@ extension RoomController: RoomDelegate {
     _ room: Room, participantDidConnect participant: RemoteParticipant
   ) {
     Task { @MainActor [weak self] in
+      self?.applySubscriptions(in: room)
       self?.updateRemoteParticipants(from: room)
     }
   }
@@ -2348,9 +2353,15 @@ extension RoomController: RoomDelegate {
     _ room: Room, participant: LocalParticipant,
     didPublishTrack publication: LocalTrackPublication
   ) {
-    guard publication.source == .screenShareVideo else { return }
+    let source = publication.source
     Task { @MainActor [weak self] in
-      self?.syncScreenShare(in: room)
+      guard let self, room === self.room else { return }
+      switch source {
+      case .microphone: try? await settle(.microphone, in: room)
+      case .camera: try? await settle(.camera, in: room)
+      case .screenShareVideo: syncScreenShare(in: room)
+      default: break
+      }
     }
   }
 
@@ -2367,7 +2378,7 @@ extension RoomController: RoomDelegate {
     didPublishTrack publication: RemoteTrackPublication
   ) {
     Task { @MainActor [weak self] in
-      self?.applyDeafened(in: room)
+      self?.applySubscriptions(in: room)
       self?.updateRemoteParticipants(from: room)
     }
   }
@@ -2392,7 +2403,7 @@ extension RoomController: RoomDelegate {
     didSubscribeTrack publication: RemoteTrackPublication
   ) {
     Task { @MainActor [weak self] in
-      self?.applyDeafened(in: room)
+      self?.applySubscriptions(in: room)
       self?.applyParticipantVolumes()
       self?.updateRemoteParticipants(from: room)
     }
@@ -2489,7 +2500,7 @@ extension RoomController: RoomDelegate {
   }
 
   nonisolated static func acceptsMediaToggle(_ state: BridgeConnectionState) -> Bool {
-    state == .connected || state == .reconnecting
+    state == .connecting || state == .connected || state == .reconnecting
   }
 
   nonisolated static func disconnectEndsCall(_ state: BridgeConnectionState) -> Bool {
@@ -2502,34 +2513,13 @@ extension RoomController: RoomDelegate {
     // must go with it; leaving it up strands a CX call the user can only end
     // from the lock screen.
     if let callId { callKitController?.endCall(callId: callId, remoteEnded: true, reason: .failed) }
+    attempt &+= 1
     self.room = nil
     let subscribers = takeSubscriberRooms()
     Task { await Self.disconnect(subscribers) }
-    pipEnabled = false
-    keyProvider = nil
-    microphoneEnabled = false
-    cameraEnabled = false
-    cameraMutedByInterruption = false
-    screenShareEnabled = false
-    callKitController?.setCameraActive(false)
-    participantCount = 0
-    remoteParticipants = []
-    lastError = BridgeError(.disconnected)
-    localConnectionQuality = nil
-    localSpeaking = false
-    localEncryptionState = nil
-    encryptionStates = [:]
-    deafened = false
-    pendingMicrophone = nil
-    pendingCamera = nil
-    pendingScreenShare = nil
-    callKitController?.reclaimAudioSession()
-    endScreenShareCapture()
-    applyMicrophoneGain(1)
     connectionState = .failed
-    removeOverlayViews()
-    removeLocalOverlayView()
-    if #available(iOS 15.0, *) { stopPiP() }
+    resetCallState()
+    lastError = BridgeError(.disconnected)
     emitSnapshotChanged()
   }
 
@@ -2540,6 +2530,7 @@ extension RoomController: RoomDelegate {
   }
 
   private func handleReconnected(from room: Room) {
+    if subscriberRooms.values.contains(where: { $0 === room }) { applySubscriptions(in: room) }
     guard room === self.room else { return }
     guard connectionState == .reconnecting else { return }
     applyConnectionState(.connected, from: room)
