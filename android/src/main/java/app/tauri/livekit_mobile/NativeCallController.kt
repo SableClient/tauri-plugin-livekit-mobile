@@ -56,6 +56,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 import livekit.LivekitModels
@@ -134,6 +136,9 @@ internal class NativeCallController(
         }
 
     private var media: CallMedia? = null
+    private val localTracks = mutableSetOf<Track>()
+    private val mutedSystemCalls = mutableSetOf<String>()
+    private val reconciling = Mutex()
 
     /** What the foreground-service notification currently shows. */
     private var presentation = NativeCallPresentation.NONE
@@ -383,7 +388,10 @@ internal class NativeCallController(
                 }
             val microphonePermitted = hasMicrophonePermission()
             val callMedia = CallMedia().also { media = it }
-            callMedia.microphone.want(microphoneEnabled && microphonePermitted)
+            val mutedBySystem =
+                callId in mutedSystemCalls || (ring.answered && ring.callId in mutedSystemCalls)
+            mutedSystemCalls.clear()
+            callMedia.microphone.want(microphoneEnabled && microphonePermitted && !mutedBySystem)
             transition {
                 copy(
                     callId = callId,
@@ -644,8 +652,11 @@ internal class NativeCallController(
 
     fun setSystemMuted(systemCallId: String, muted: Boolean) {
         scope.launch {
-            val current = media ?: return@launch
-            if (!isSystemCall(systemCallId)) return@launch
+            val current = media
+            if (current == null || !isSystemCall(systemCallId)) {
+                if (muted) mutedSystemCalls.add(systemCallId) else mutedSystemCalls.remove(systemCallId)
+                return@launch
+            }
             if (!muted && !hasMicrophonePermission()) return@launch
             current.microphone.want(!muted)
             settleMedia(current.microphone, null)
@@ -946,6 +957,7 @@ internal class NativeCallController(
         publish: suspend () -> Boolean,
     ): Boolean {
         track.enabled = false
+        localTracks.add(track)
         if (!publish()) return false
         val local = target.localParticipant
         val publication =
@@ -984,8 +996,8 @@ internal class NativeCallController(
         }
     }
 
-    private fun silenceForReconnect(target: Room) {
-        target.localParticipant.trackPublications.values.forEach { it.track?.enabled = false }
+    private fun silenceForReconnect() {
+        localTracks.forEach { runCatching { it.enabled = false } }
     }
 
     @SuppressLint("MissingPermission")
@@ -1254,24 +1266,33 @@ internal class NativeCallController(
         invoke: Invoke,
     ) {
         scope.launch {
-            if (!isActiveCall(callId)) {
-                invoke.resolve(snapshotJson())
-                return@launch
-            }
-            val publisher = backends.firstOrNull { it.id == publisherId }
-            if (snapshot.connectionState != NativeCallWire.STATE_CONNECTED || publisher == null) {
-                reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
-                return@launch
-            }
-            val wanted = backends.filter { it.id != publisherId }
-            subscribers.keys
-                .filter { id -> wanted.none { it.id == id } }
-                .forEach { id -> subscribers.remove(id)?.let(::closeSubscriber) }
-            if (publisherUrl != publisher.url && !movePublisher(publisher, invoke)) return@launch
-            wanted.filter { it.id !in subscribers }.forEach(::connectSubscriber)
-            refreshCallParticipants()
-            invoke.resolve(snapshotJson())
+            reconciling.withLock { applyBackends(callId, publisherId, backends, invoke) }
         }
+    }
+
+    private suspend fun applyBackends(
+        callId: String,
+        publisherId: String,
+        backends: List<NativeCallBackend>,
+        invoke: Invoke,
+    ) {
+        if (!isActiveCall(callId)) {
+            invoke.resolve(snapshotJson())
+            return
+        }
+        val publisher = backends.firstOrNull { it.id == publisherId }
+        if (snapshot.connectionState != NativeCallWire.STATE_CONNECTED || publisher == null) {
+            reject(invoke, NativeCallWire.ERR_INVALID_REQUEST)
+            return
+        }
+        val wanted = backends.filter { it.id != publisherId }
+        subscribers.keys
+            .filter { id -> wanted.none { it.id == id } }
+            .forEach { id -> subscribers.remove(id)?.let(::closeSubscriber) }
+        if (publisherUrl != publisher.url && !movePublisher(publisher, invoke)) return
+        wanted.filter { it.id !in subscribers }.forEach(::connectSubscriber)
+        refreshCallParticipants()
+        invoke.resolve(snapshotJson())
     }
 
     private fun connectSubscriber(backend: NativeCallBackend) {
@@ -1378,6 +1399,7 @@ internal class NativeCallController(
         runCatching { oldRoom.disconnect() }
         runCatching { oldRoom.release() }
         senderCryptors.clear()
+        localTracks.clear()
         try {
             newRoom.connect(backend.url, backend.token)
         } catch (_: Exception) {
@@ -1584,7 +1606,7 @@ internal class NativeCallController(
                 emitSnapshotChanged()
             }
             is RoomEvent.Reconnecting -> {
-                silenceForReconnect(event.room)
+                silenceForReconnect()
                 if (snapshot.connectionState != NativeCallWire.STATE_CONNECTED) return
                 transition { copy(connectionState = NativeCallWire.STATE_RECONNECTING) }
                 emitSnapshotChanged()
@@ -1616,6 +1638,7 @@ internal class NativeCallController(
             // retains an unpublished/unsubscribed/replaced track.
             is RoomEvent.TrackPublished -> {
                 (event.publication as? LocalTrackPublication)?.let { publication ->
+                    publication.track?.let(localTracks::add)
                     runCatching { releaseTrack(event.room, publication) }
                         .onFailure { reportMediaFailure() }
                 }
@@ -1633,6 +1656,7 @@ internal class NativeCallController(
                 }
                 forgetEncryptionState(event.room, event.participant, event.publication.sid)
                 if (event.room === room) senderCryptors.forget(event.publication.sid)
+                localTracks.remove(event.publication.track)
                 applyParticipantStateIfChanged()
                 videoOverlay.reconcile(callRooms())
                 localVideoOverlay.reconcile(room)
@@ -1831,6 +1855,7 @@ internal class NativeCallController(
         // Destroy key material and the native provider after every room (and its
         // frame cryptors) is fully released.
         senderCryptors.clear()
+        localTracks.clear()
         encryptionStates.clear()
         val endingKeys = e2ee
         e2ee = null

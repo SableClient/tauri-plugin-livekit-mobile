@@ -14,6 +14,7 @@ import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
+import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.Track
@@ -91,6 +92,22 @@ class CallServerInstrumentedTest {
     }
 
     @Test
+    fun aFullReconnectSilencesTheMicrophoneEvenWhenHandledLate() = runBlocking {
+        connect(microphone = true, keys = listOf(key(0)))
+        val room = controllerField<Room>("room")
+        val track = room.localParticipant.trackPublications.values.single().track!!
+        assertTrue(track.enabled)
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        controllerField<CoroutineScope>("scope").launch { Thread.sleep(300) }
+        Room::class.java.getDeclaredMethod("reconnect").apply { isAccessible = true }.invoke(room)
+        await("reconnect") {
+            controller.snapshotJson().getString("connectionState") == "reconnecting"
+        }
+        assertFalse(track.enabled)
+        await("microphone after the reconnect") { track.enabled }
+    }
+
+    @Test
     fun anUnencryptedPeerIsRefusedInAnEncryptedCall() = runBlocking {
         val peer = join("peer", keys = null)
         connect(microphone = false, keys = listOf(key(0)))
@@ -157,6 +174,27 @@ class CallServerInstrumentedTest {
     }
 
     @Test
+    fun aServerChangeDuringAnotherMoveIsApplied() = runBlocking {
+        val peer = join("peer", keys = null)
+        connect(microphone = false, keys = emptyList())
+        val moves = listOf("first" to "$url/", "second" to url!!).map { (id, address) ->
+            CompletableFuture<String>().also {
+                val backend = NativeCallBackend(id, address, token(id))
+                controller.reconcileBackends("call", id, listOf(backend), invoke(it))
+            }
+        }
+        moves.forEach { it.get(20, TimeUnit.SECONDS) }
+        await("second server") { peer.remoteParticipants.keys.any { it.value == "second" } }
+    }
+
+    @Test
+    fun aSystemMuteBeforeTheConnectIsKept() = runBlocking {
+        controller.setSystemMuted("call", true)
+        connect(microphone = true, keys = emptyList())
+        assertFalse(controller.snapshotJson().getBoolean("microphoneEnabled"))
+    }
+
+    @Test
     fun aDisconnectCancelsTheConnectInFlight() {
         val connected = CompletableFuture<String>()
         connectInto(connected, microphone = true, keys = emptyList())
@@ -164,6 +202,12 @@ class CallServerInstrumentedTest {
         assertTrue(runCatching { connected.get(10, TimeUnit.SECONDS) }.isFailure)
         assertEquals("idle", controller.snapshotJson().getString("connectionState"))
     }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> controllerField(name: String): T =
+        NativeCallController::class.java.getDeclaredField(name)
+            .apply { isAccessible = true }
+            .get(controller) as T
 
     private fun remote(): JSONObject? =
         controller.snapshotJson().getJSONArray("remoteParticipants").optJSONObject(0)
