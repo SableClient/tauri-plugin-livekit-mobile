@@ -135,4 +135,13 @@ class NativeCallVideoTest {
         val preference = NativeVideoEncoding(frameRate = 30, codec = "vp9")
         assertSame(preference, fitScreenEncoding(preference, 2400, 1080))
     }
+
+    @Test
+    fun `an encrypted call has no backup codec for LiveKit to publish in the clear`() {
+        for (codec in listOf("vp8", "vp9", "av1")) {
+            val defaults = withoutBackupCodec(VideoTrackPublishDefaults(videoCodec = codec))
+            assertEquals(codec, defaults.videoCodec)
+            assertEquals(codec, defaults.backupCodec?.codec)
+        }
+    }
 }

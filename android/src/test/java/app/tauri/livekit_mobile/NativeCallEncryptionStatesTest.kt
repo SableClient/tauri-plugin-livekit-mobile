@@ -1,6 +1,7 @@
 package app.tauri.livekit_mobile
 
 import io.livekit.android.e2ee.E2EEState
+import livekit.org.webrtc.FrameCryptor.FrameCryptionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -93,5 +94,11 @@ class NativeCallEncryptionStatesTest {
         assertEquals("unencrypted", states.wireFor("@ada", listOf("TR_1"), unencrypted = true))
         assertEquals("unencrypted", states.wireFor("@ada", emptyList(), unencrypted = true))
         assertEquals("internal_error", states.wireFor("@ada", listOf("TR_1")))
+    }
+
+    @Test
+    fun `every cryptor state has a room state`() {
+        for (state in FrameCryptionState.entries) encryptionStateOf(state)
+        assertEquals(E2EEState.MISSING_KEY, encryptionStateOf(FrameCryptionState.MISSINGKEY))
     }
 }

@@ -1,5 +1,6 @@
 package app.tauri.livekit_mobile
 
+import io.livekit.android.room.participant.BackupVideoCodec
 import io.livekit.android.room.participant.VideoTrackPublishDefaults
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.VideoCaptureParameter
@@ -78,3 +79,8 @@ internal fun videoPublishDefaults(
         simulcast = preference.simulcast ?: base.simulcast,
     )
 }
+
+/** LiveKit publishes a backup codec from a second sender that never gets a
+ * frame cryptor; naming the primary codec is how it is told to have none. */
+internal fun withoutBackupCodec(base: VideoTrackPublishDefaults): VideoTrackPublishDefaults =
+    base.copy(backupCodec = BackupVideoCodec(codec = base.videoCodec))

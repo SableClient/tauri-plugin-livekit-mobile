@@ -41,17 +41,18 @@ import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackPublication
-import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import io.livekit.android.util.flow
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
@@ -124,6 +125,16 @@ internal class NativeCallController(
 
     private val encryptionStates = NativeCallEncryptionStates()
 
+    private val senderCryptors =
+        NativeCallSenderCryptors { sid, state ->
+            scope.launch {
+                encryptionStates.record(null, sid, state)
+                applyParticipantStateIfChanged()
+            }
+        }
+
+    private var media: CallMedia? = null
+
     /** What the foreground-service notification currently shows. */
     private var presentation = NativeCallPresentation.NONE
     private var incomingCallId: String? = null
@@ -131,6 +142,9 @@ internal class NativeCallController(
     /** LiveKit owns the output route for the whole call. */
     @Volatile
     private var audioHandler: AudioSwitchHandler? = null
+
+    @Volatile
+    private var chosenRoute: AudioDevice? = null
     private var screenAudio: ScreenAudioCapturer? = null
     private var screenAudioTrack: LocalAudioTrack? = null
 
@@ -156,6 +170,7 @@ internal class NativeCallController(
             handler.availableAudioDevices.firstOrNull { audioRouteId(it) == routeId }
                 ?: return false
         handler.selectDevice(device)
+        chosenRoute = device
         return true
     }
 
@@ -189,6 +204,14 @@ internal class NativeCallController(
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
             (appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
                 .getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+
+    /** A new room comes with its own audio handler and device module. */
+    private fun restoreAudioDevices(target: Room) {
+        chosenRoute?.let { audioHandler?.selectDevice(it) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val input = inputDevices().firstOrNull { it.id == preferredInputId } ?: return
+        audioDeviceModule(target)?.setPreferredInputDevice(input)
+    }
 
     @RequiresApi(Build.VERSION_CODES.M)
     private fun inputDevices(): List<AudioDeviceInfo> =
@@ -336,133 +359,138 @@ internal class NativeCallController(
         callChannel: Channel,
         invoke: Invoke,
     ) {
-        connectJob =
-            scope.launch {
-                val currentAttempt = ++attempt
-                intentionalDisconnect = false
-                audioProcessing = processing
-                microphoneGain.gain = gain
-                videoPreferences = video
-                participantVolumes.clear()
-                channel = callChannel
-                presentation = presentation.forCall(callId)
-                transition {
-                    copy(
-                        callId = callId,
-                        connectionState = NativeCallWire.STATE_CONNECTING,
-                        microphoneEnabled = false,
-                        cameraEnabled = false,
-                        participantCount = 0,
-                        remoteParticipants = emptyList(),
-                        lastErrorCode = null,
-                        localSpeaking = false,
-                        localEncryptionState = null,
-                        deafened = false,
-                        screenShareAudioEnabled = false,
-                    )
+        scope.launch {
+            if (snapshot.isActive) {
+                if (snapshot.callId == callId) {
+                    invoke.resolve(snapshotJson())
+                } else {
+                    reject(invoke, NativeCallWire.ERR_BUSY)
                 }
-                startCallForegroundService(preferMicrophone = microphoneEnabled)
-                emitSnapshotChanged()
-
-                val newRoom =
-                    try {
-                        eglBase = EglBase.create()
-                        // Owning the handler is what makes the route picker
-                        // work; a Telecom endpoint change is overridden
-                        // before it can be confirmed.
-                        createRoom(AudioSwitchHandler(appContext).also { audioHandler = it })
-                    } catch (_: Exception) {
-                        failConnect(currentAttempt, null, invoke, NativeCallWire.ERR_CONNECT_FAILED)
-                        return@launch
-                    }
-                room = newRoom
-                eventJob =
-                    launch {
-                        newRoom.events.collect { event ->
-                            if (currentAttempt == attempt && room === newRoom) {
-                                handleRoomEvent(event)
-                            }
-                        }
-                    }
-                if (encryptionKeys.isNotEmpty()) {
-                    // E2EE calls only: create a fresh per-call provider, install
-                    // the full key ring, and wire it before connect. Any JNI/SDK
-                    // failure settles this invoke through the bounded connect
-                    // error path, which releases the room and destroys the
-                    // provider via teardownRoom instead of leaking either.
-                    try {
-                        val keys = NativeCallE2EEKeys()
-                        e2ee = keys
-                        encryptionKeys.forEach(keys::install)
-                        enableE2EE(newRoom, keys)
-                    } catch (_: Exception) {
-                        failConnect(
-                            currentAttempt,
-                            null,
-                            invoke,
-                            NativeCallWire.ERR_CONNECT_FAILED,
-                        )
-                        return@launch
-                    }
-                }
-                try {
-                    newRoom.connect(url, token)
-                } catch (cancelled: CancellationException) {
-                    // A cancel/disconnect raced this attempt; it already owns
-                    // the snapshot. Settle this invoke and drop the orphan room.
-                    runCatching { newRoom.disconnect() }
-                    runCatching { newRoom.release() }
-                    reject(invoke, NativeCallWire.ERR_CANCELLED)
-                    return@launch
-                } catch (_: Exception) {
-                    failConnect(currentAttempt, newRoom, invoke, NativeCallWire.ERR_CONNECT_FAILED)
-                    return@launch
-                }
-                if (currentAttempt != attempt || room !== newRoom) {
-                    // Superseded while connecting; the superseder owns the state.
-                    runCatching { newRoom.disconnect() }
-                    runCatching { newRoom.release() }
-                    reject(invoke, NativeCallWire.ERR_CANCELLED)
-                    return@launch
-                }
-
-                var microphoneActive = false
-                var microphoneError: String? = null
-                if (microphoneEnabled && hasMicrophonePermission()) {
-                    microphoneActive =
-                        try {
-                            newRoom.localParticipant.setMicrophoneEnabled(true)
-                            true
-                        } catch (_: CancellationException) {
-                            reject(invoke, NativeCallWire.ERR_CANCELLED)
-                            return@launch
-                        } catch (_: Exception) {
-                            microphoneError = NativeCallWire.ERR_MEDIA_FAILED
-                            false
-                        }
-                } else if (microphoneEnabled) {
-                    microphoneError = NativeCallWire.ERR_PERMISSION_DENIED
-                }
-                if (currentAttempt != attempt || room !== newRoom) {
-                    reject(invoke, NativeCallWire.ERR_CANCELLED)
-                    return@launch
-                }
-
-                publisherUrl = url
-                applySubscriptions()
-                transition {
-                    copy(
-                        connectionState = NativeCallWire.STATE_CONNECTED,
-                        microphoneEnabled = microphoneActive,
-                        lastErrorCode = microphoneError?.let(NativeCallWire::sanitize),
-                        participantCount = newRoom.remoteParticipants.size,
-                        remoteParticipants = remoteParticipantsProjection(newRoom),
-                    )
-                }
-                presentOngoing()
-                emitSnapshotChanged()
-                invoke.resolve(snapshotJson())
+                return@launch
             }
+            val currentAttempt = ++attempt
+            connectJob = coroutineContext.job
+            intentionalDisconnect = false
+            audioProcessing = processing
+            microphoneGain.gain = gain
+            videoPreferences = video
+            participantVolumes.clear()
+            channel = callChannel
+            presentation = presentation.forCall(callId)
+            val microphonePermitted = hasMicrophonePermission()
+            val callMedia = CallMedia().also { media = it }
+            callMedia.microphone.want(microphoneEnabled && microphonePermitted)
+            transition {
+                copy(
+                    callId = callId,
+                    connectionState = NativeCallWire.STATE_CONNECTING,
+                    microphoneEnabled = false,
+                    cameraEnabled = false,
+                    participantCount = 0,
+                    remoteParticipants = emptyList(),
+                    lastErrorCode = null,
+                    localSpeaking = false,
+                    localEncryptionState = null,
+                    deafened = false,
+                    screenShareAudioEnabled = false,
+                )
+            }
+            startCallForegroundService()
+            emitSnapshotChanged()
+
+            val newRoom =
+                try {
+                    eglBase = EglBase.create()
+                    // Owning the handler is what makes the route picker
+                    // work; a Telecom endpoint change is overridden
+                    // before it can be confirmed.
+                    createRoom(AudioSwitchHandler(appContext).also { audioHandler = it })
+                } catch (_: Exception) {
+                    failConnect(currentAttempt, null, invoke, NativeCallWire.ERR_CONNECT_FAILED)
+                    return@launch
+                }
+            room = newRoom
+            eventJob =
+                launch {
+                    newRoom.events.collect { event ->
+                        if (currentAttempt == attempt && room === newRoom) {
+                            handleRoomEvent(event)
+                        }
+                    }
+                }
+            if (encryptionKeys.isNotEmpty()) {
+                // E2EE calls only: create a fresh per-call provider, install
+                // the full key ring, and wire it before connect. Any JNI/SDK
+                // failure settles this invoke through the bounded connect
+                // error path, which releases the room and destroys the
+                // provider via teardownRoom instead of leaking either.
+                try {
+                    val keys = NativeCallE2EEKeys()
+                    e2ee = keys
+                    encryptionKeys.forEach(keys::install)
+                    enableE2EE(newRoom, keys)
+                } catch (_: Exception) {
+                    failConnect(
+                        currentAttempt,
+                        null,
+                        invoke,
+                        NativeCallWire.ERR_CONNECT_FAILED,
+                    )
+                    return@launch
+                }
+            }
+            try {
+                newRoom.connect(url, token)
+            } catch (cancelled: CancellationException) {
+                // A cancel/disconnect raced this attempt; it already owns
+                // the snapshot. Settle this invoke and drop the orphan room.
+                runCatching { newRoom.disconnect() }
+                runCatching { newRoom.release() }
+                reject(invoke, NativeCallWire.ERR_CANCELLED)
+                return@launch
+            } catch (_: Exception) {
+                failConnect(currentAttempt, newRoom, invoke, NativeCallWire.ERR_CONNECT_FAILED)
+                return@launch
+            }
+            if (currentAttempt != attempt || room !== newRoom) {
+                // Superseded while connecting; the superseder owns the state.
+                runCatching { newRoom.disconnect() }
+                runCatching { newRoom.release() }
+                reject(invoke, NativeCallWire.ERR_CANCELLED)
+                return@launch
+            }
+
+            publisherUrl = url
+            callMedia.connected.complete(newRoom)
+            applySubscriptions()
+            val microphoneSettled =
+                try {
+                    callMedia.microphone.settle()
+                } catch (_: CancellationException) {
+                    reject(invoke, NativeCallWire.ERR_CANCELLED)
+                    return@launch
+                }
+            if (currentAttempt != attempt || room == null) {
+                reject(invoke, NativeCallWire.ERR_CANCELLED)
+                return@launch
+            }
+
+            transition {
+                copy(
+                    connectionState = NativeCallWire.STATE_CONNECTED,
+                    lastErrorCode =
+                        when {
+                            microphoneEnabled && !microphonePermitted ->
+                                NativeCallWire.ERR_PERMISSION_DENIED
+                            !microphoneSettled -> NativeCallWire.ERR_MEDIA_FAILED
+                            else -> null
+                        },
+                ).withCallParticipants()
+            }
+            presentOngoing()
+            emitSnapshotChanged()
+            invoke.resolve(snapshotJson())
+        }
     }
 
     fun disconnect(callId: String, invoke: Invoke) = endCall(callId, invoke)
@@ -472,33 +500,34 @@ internal class NativeCallController(
     /** Ends whatever call is live; the notification hangup button is not a
      * command, so there is no invoke to settle. */
     fun disconnectActiveCall() {
-        val callId = snapshot.callId ?: return
-        endCall(callId, null)
+        scope.launch { if (snapshot.callId != null) endLiveCall() }
     }
 
     /** Cancels any in-flight connect and tears the matching room down; safe to
      * run while a connect is suspended. Settles with an idle snapshot. */
-    private fun endCall(callId: String, invoke: Invoke?) {
+    private fun endCall(callId: String, invoke: Invoke) {
         scope.launch {
-            ++attempt
-            if (snapshot.callId != callId) {
-                // A stale request must never tear down a replacement call.
-                invoke?.resolve(snapshotJson())
-                return@launch
-            }
-            intentionalDisconnect = true
-            connectJob?.cancel()
-            teardownRoom()
-            stopCallForegroundService()
-            transition { toIdle() }
-            emitSnapshotChanged()
-            channel = null
-            invoke?.resolve(snapshotJson())
+            // A stale request must never tear down a replacement call.
+            if (snapshot.callId == callId) endLiveCall()
+            invoke.resolve(snapshotJson())
         }
     }
 
+    private fun endLiveCall() {
+        ++attempt
+        intentionalDisconnect = true
+        connectJob?.cancel()
+        teardownRoom()
+        stopCallForegroundService()
+        transition { toIdle() }
+        emitSnapshotChanged()
+        channel = null
+    }
+
     fun setMicrophoneEnabled(callId: String, enabled: Boolean, invoke: Invoke) =
-        applyMicrophone(callId, enabled, invoke)
+        changeMedia(callId, invoke, permitted = !enabled || hasMicrophonePermission()) { media ->
+            media.microphone.also { it.want(enabled) }
+        }
 
     /** Records the processing for later captures and applies it to a live
      * microphone track. `applyOptions` fails on a disposed track, which is the
@@ -605,8 +634,11 @@ internal class NativeCallController(
      * publishing audio. There is no hold capability to restore from, so the
      * mute lands in the snapshot and the user decides when to undo it. */
     fun muteForSystemInactive() {
-        val callId = snapshot.callId ?: return
-        applyMicrophone(callId, false, null)
+        scope.launch {
+            val current = media ?: return@launch
+            current.microphone.want(false)
+            settleMedia(current.microphone, null)
+        }
     }
 
     /**
@@ -633,10 +665,7 @@ internal class NativeCallController(
                         snapshot.callId == callId &&
                             snapshot.connectionState == NativeCallWire.STATE_CONNECTED,
                 )
-            startCallForegroundService(
-                preferMicrophone = snapshot.callId == callId && snapshot.microphoneEnabled,
-                preferCamera = snapshot.callId == callId && snapshot.cameraEnabled,
-            )
+            startCallForegroundService()
         }
     }
 
@@ -682,10 +711,7 @@ internal class NativeCallController(
         val ongoing = presentation.ongoing()
         if (ongoing == presentation) return
         presentation = ongoing
-        startCallForegroundService(
-            preferMicrophone = snapshot.microphoneEnabled,
-            preferCamera = snapshot.cameraEnabled,
-        )
+        startCallForegroundService()
     }
 
     /** The service could not enter the foreground (a while-in-use type cannot
@@ -700,87 +726,10 @@ internal class NativeCallController(
         }
     }
 
-    private fun applyMicrophone(callId: String, enabled: Boolean, invoke: Invoke?) {
-        scope.launch {
-            if (snapshot.callId != callId) {
-                invoke?.resolve(snapshotJson())
-                return@launch
-            }
-            val currentRoom = room
-            if (currentRoom == null) {
-                invoke?.let { reject(it, NativeCallWire.ERR_UNAVAILABLE) }
-                return@launch
-            }
-            if (snapshot.microphoneEnabled == enabled) {
-                invoke?.resolve(snapshotJson())
-                return@launch
-            }
-            if (enabled && !hasMicrophonePermission()) {
-                invoke?.let { reject(it, NativeCallWire.ERR_PERMISSION_DENIED) }
-                return@launch
-            }
-            try {
-                if (screenAudio != null) {
-                    applyScreenAudioRoute(currentRoom, enabled)
-                } else {
-                    currentRoom.localParticipant.setMicrophoneEnabled(enabled)
-                }
-            } catch (_: Exception) {
-                transition { copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
-                emitSnapshotChanged()
-                invoke?.let { reject(it, NativeCallWire.ERR_MEDIA_FAILED) }
-                return@launch
-            }
-            transition { copy(microphoneEnabled = enabled) }
-            // The microphone service type follows the publication both ways: a
-            // muted call must not keep claiming a microphone it is not using.
-            startCallForegroundService(
-                preferMicrophone = enabled || screenAudio != null,
-                preferCamera = snapshot.cameraEnabled,
-            )
-            emitSnapshotChanged()
-            invoke?.resolve(snapshotJson())
+    fun setCameraEnabled(callId: String, enabled: Boolean, invoke: Invoke) =
+        changeMedia(callId, invoke, permitted = !enabled || hasCameraPermission()) { media ->
+            media.camera.also { it.want(enabled) }
         }
-    }
-
-    fun setCameraEnabled(callId: String, enabled: Boolean, invoke: Invoke) {
-        scope.launch {
-            if (snapshot.callId != callId) {
-                invoke.resolve(snapshotJson())
-                return@launch
-            }
-            val currentRoom = room
-            if (currentRoom == null) {
-                reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
-                return@launch
-            }
-            if (snapshot.cameraEnabled == enabled) {
-                invoke.resolve(snapshotJson())
-                return@launch
-            }
-            if (enabled && !hasCameraPermission()) {
-                reject(invoke, NativeCallWire.ERR_PERMISSION_DENIED)
-                return@launch
-            }
-            try {
-                currentRoom.localParticipant.setCameraEnabled(enabled)
-            } catch (_: Exception) {
-                transition { copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
-                emitSnapshotChanged()
-                reject(invoke, NativeCallWire.ERR_MEDIA_FAILED)
-                return@launch
-            }
-            transition { copy(cameraEnabled = enabled) }
-            // The camera service type has to follow the publication: without it
-            // the capture stops as soon as the app leaves the foreground.
-            startCallForegroundService(
-                preferMicrophone = snapshot.microphoneEnabled,
-                preferCamera = enabled,
-            )
-            emitSnapshotChanged()
-            invoke.resolve(snapshotJson())
-        }
-    }
 
     /** [projectionData] is the consent Intent; required to enable, ignored to disable. */
     fun setScreenShareEnabled(
@@ -789,106 +738,239 @@ internal class NativeCallController(
         projectionData: Intent?,
         audio: Boolean,
         invoke: Invoke,
+    ) =
+        changeMedia(callId, invoke, permitted = !enabled || projectionData != null) { media ->
+            media.screenShare.also {
+                if (!enabled || projectionData == null) {
+                    it.want(null)
+                } else if (it.desired == null) {
+                    it.want(ScreenShareRequest(projectionData, audio))
+                }
+            }
+        }
+
+    private fun changeMedia(
+        callId: String,
+        invoke: Invoke,
+        permitted: Boolean,
+        request: (CallMedia) -> DesiredState<*>,
     ) {
         scope.launch {
-            if (snapshot.callId != callId) {
-                invoke.resolve(snapshotJson())
-                return@launch
+            val current = media
+            when {
+                snapshot.callId != callId -> invoke.resolve(snapshotJson())
+                current == null -> reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
+                !permitted -> reject(invoke, NativeCallWire.ERR_PERMISSION_DENIED)
+                else -> settleMedia(request(current), invoke)
             }
-            val currentRoom = room
-            if (currentRoom == null) {
-                reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
-                return@launch
-            }
-            if (snapshot.screenShareEnabled == enabled) {
-                invoke.resolve(snapshotJson())
-                return@launch
-            }
-            val consent = if (enabled) projectionData else null
-            if (enabled && consent == null) {
-                reject(invoke, NativeCallWire.ERR_PERMISSION_DENIED)
-                return@launch
-            }
-            // The service type must be foreground before capture starts, so
-            // unlike the camera this restart cannot wait until after.
-            if (enabled) {
-                startCallForegroundService(
-                    preferMicrophone = snapshot.microphoneEnabled,
-                    preferCamera = snapshot.cameraEnabled,
-                    preferScreenShare = true,
-                )
-            }
-            val applied = try {
-                if (consent != null) {
-                    currentRoom.localParticipant.setScreenShareEnabled(
-                        true,
-                        ScreenCaptureParams(
-                            mediaProjectionPermissionResultData = consent,
-                            // The system's own "Stop sharing" bypasses us.
-                            onStop = { handleScreenShareStopped(callId) },
-                        ),
-                    )
-                } else {
-                    currentRoom.localParticipant.setScreenShareEnabled(false)
-                }
-            } catch (_: Exception) {
-                if (enabled) {
-                    startCallForegroundService(
-                        preferMicrophone = snapshot.microphoneEnabled,
-                        preferCamera = snapshot.cameraEnabled,
-                        preferScreenShare = false,
-                    )
-                }
-                transition { copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
-                emitSnapshotChanged()
-                reject(invoke, NativeCallWire.ERR_MEDIA_FAILED)
-                return@launch
-            }
-            // The SDK reports a refusal by returning false, not by throwing.
-            if (!applied) {
-                if (enabled) {
-                    startCallForegroundService(
-                        preferMicrophone = snapshot.microphoneEnabled,
-                        preferCamera = snapshot.cameraEnabled,
-                        preferScreenShare = false,
-                    )
-                }
-                transition { copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
-                emitSnapshotChanged()
-                reject(invoke, NativeCallWire.ERR_MEDIA_FAILED)
-                return@launch
-            }
-            if (enabled) {
-                if (audio) startScreenAudio(currentRoom)
-            } else {
-                stopScreenAudio(currentRoom)
-            }
-            transition {
-                copy(screenShareEnabled = enabled, screenShareAudioEnabled = screenAudio != null)
-            }
-            startCallForegroundService(
-                preferMicrophone = snapshot.microphoneEnabled || screenAudio != null,
-                preferCamera = snapshot.cameraEnabled,
-                preferScreenShare = enabled,
-            )
-            emitSnapshotChanged()
-            invoke.resolve(snapshotJson())
         }
     }
 
-    /** Stopped from the system UI; the track is already gone. */
-    private fun handleScreenShareStopped(callId: String) {
-        scope.launch {
-            if (snapshot.callId != callId || !snapshot.screenShareEnabled) return@launch
-            room?.let { stopScreenAudio(it) }
-            transition { copy(screenShareEnabled = false, screenShareAudioEnabled = false) }
-            startCallForegroundService(
-                preferMicrophone = snapshot.microphoneEnabled,
-                preferCamera = snapshot.cameraEnabled,
-                preferScreenShare = false,
-            )
-            emitSnapshotChanged()
+    private suspend fun settleMedia(state: DesiredState<*>, invoke: Invoke?) {
+        val settled =
+            try {
+                state.settle()
+            } catch (_: CancellationException) {
+                invoke?.let { reject(it, NativeCallWire.ERR_CANCELLED) }
+                return
+            }
+        if (invoke == null) return
+        if (settled) invoke.resolve(snapshotJson()) else reject(invoke, NativeCallWire.ERR_MEDIA_FAILED)
+    }
+
+    /** Runs [operation] in the publisher room once it is connected, and again
+     * when the call moved to another room meanwhile. */
+    private suspend fun inPublisherRoom(
+        media: CallMedia,
+        operation: suspend (Room) -> Boolean,
+    ): Boolean {
+        while (true) {
+            val connected = media.connected
+            val target = connected.await()
+            val applied =
+                try {
+                    operation(target)
+                } catch (_: Exception) {
+                    coroutineContext.ensureActive()
+                    false
+                }
+            if (media.connected === connected) return applied
         }
+    }
+
+    private fun mediaChanged(change: NativeCallSnapshot.() -> NativeCallSnapshot) {
+        transition(change)
+        // Every service type follows what is published: a muted call must not
+        // keep claiming a microphone it is not using.
+        startCallForegroundService()
+        emitSnapshotChanged()
+    }
+
+    private suspend fun applyMicrophone(media: CallMedia, enabled: Boolean): Boolean {
+        val applied =
+            inPublisherRoom(media) { target ->
+                if (screenAudio != null) {
+                    applyScreenAudioRoute(target, enabled)
+                } else {
+                    publishMicrophone(target, enabled)
+                }
+            }
+        if (applied) mediaChanged { copy(microphoneEnabled = enabled) }
+        return applied
+    }
+
+    private suspend fun publishMicrophone(target: Room, enabled: Boolean): Boolean {
+        val local = target.localParticipant
+        if (!enabled || local.getTrackPublication(Track.Source.MICROPHONE) != null) {
+            return local.setMicrophoneEnabled(enabled)
+        }
+        val track = local.getOrCreateDefaultAudioTrack()
+        track.prewarm()
+        var published = false
+        try {
+            published = publishSilenced(target, track) { local.publishAudioTrack(track) }
+        } finally {
+            if (!published) {
+                track.stop()
+                track.stopPrewarm()
+            }
+        }
+        return published
+    }
+
+    private suspend fun applyCamera(media: CallMedia, enabled: Boolean): Boolean {
+        val applied = inPublisherRoom(media) { target -> publishCamera(target, enabled) }
+        if (applied) mediaChanged { copy(cameraEnabled = enabled) }
+        return applied
+    }
+
+    private suspend fun publishCamera(target: Room, enabled: Boolean): Boolean {
+        val local = target.localParticipant
+        if (!enabled || local.getTrackPublication(Track.Source.CAMERA) != null) {
+            return local.setCameraEnabled(enabled)
+        }
+        val track = local.getOrCreateDefaultVideoTrack()
+        var published = false
+        try {
+            track.startCapture()
+            published = publishSilenced(target, track) { local.publishVideoTrack(track) }
+        } finally {
+            if (!published) track.stop()
+        }
+        return published
+    }
+
+    private suspend fun applyScreenShare(media: CallMedia, share: ScreenShareRequest?): Boolean {
+        // The service type must be foreground before capture starts.
+        if (share != null) startCallForegroundService()
+        val applied =
+            inPublisherRoom(media) { target ->
+                when {
+                    share == null -> {
+                        media.microphone.hold { stopScreenAudio(target) }
+                        target.localParticipant.setScreenShareEnabled(false)
+                    }
+                    media.screenShare.desired !== share -> false
+                    publishScreenShare(target, media, share) -> {
+                        if (share.audio) media.microphone.hold { startScreenAudio(target) }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        if (applied) {
+            mediaChanged {
+                copy(
+                    screenShareEnabled = share != null,
+                    screenShareAudioEnabled = screenAudio != null,
+                )
+            }
+        }
+        return applied
+    }
+
+    private suspend fun publishScreenShare(
+        target: Room,
+        media: CallMedia,
+        share: ScreenShareRequest,
+    ): Boolean {
+        val local = target.localParticipant
+        val track =
+            local.createScreencastTrack(mediaProjectionPermissionResultData = share.consent) {
+                // The system's own "Stop sharing" bypasses us.
+                scope.launch {
+                    if (media.screenShare.desired !== share) return@launch
+                    media.screenShare.want(null)
+                    settleMedia(media.screenShare, null)
+                }
+            }
+        var published = false
+        try {
+            track.startForegroundService(null, null)
+            track.startCapture()
+            published = publishSilenced(target, track) { local.publishVideoTrack(track) }
+        } finally {
+            if (!published) {
+                track.stop()
+                track.dispose()
+            }
+        }
+        return published
+    }
+
+    /**
+     * Publishes [track] disabled. LiveKit can send before it attaches a frame
+     * cryptor, and a mute can arrive while the publish is still in flight.
+     */
+    private suspend fun publishSilenced(
+        target: Room,
+        track: Track,
+        publish: suspend () -> Boolean,
+    ): Boolean {
+        track.enabled = false
+        if (!publish()) return false
+        val local = target.localParticipant
+        val publication =
+            local.trackPublications.values.firstOrNull { it.track === track } as? LocalTrackPublication
+                ?: return false
+        try {
+            releaseTrack(target, publication)
+        } catch (failure: Exception) {
+            local.unpublishTrack(track)
+            throw failure
+        }
+        return true
+    }
+
+    /** Lets a silenced track send, encrypted if the call is, unless it was
+     * switched off meanwhile. */
+    private fun releaseTrack(target: Room, publication: LocalTrackPublication) {
+        if (target.localParticipant.trackPublications[publication.sid] !== publication) return
+        val track = publication.track ?: return
+        e2ee?.let { senderCryptors.secure(target, publication, it) }
+        if (!isWanted(publication.source)) {
+            publication.muted = true
+            if (publication.source == Track.Source.CAMERA) (track as? LocalVideoTrack)?.stopCapture()
+        } else if (!publication.muted) {
+            track.enabled = true
+        }
+    }
+
+    private fun isWanted(source: Track.Source): Boolean {
+        val current = media ?: return false
+        return when (source) {
+            Track.Source.MICROPHONE -> current.microphone.desired
+            Track.Source.CAMERA -> current.camera.desired
+            Track.Source.SCREEN_SHARE -> current.screenShare.desired != null
+            Track.Source.SCREEN_SHARE_AUDIO ->
+                !screenAudioRoute(snapshot.microphoneEnabled).screenAudioMuted
+            else -> true
+        }
+    }
+
+    /** A full reconnect publishes the same tracks again from new senders. */
+    private fun silenceForReconnect(target: Room) {
+        target.localParticipant.trackPublications.values.forEach { it.track?.enabled = false }
     }
 
     @SuppressLint("MissingPermission")
@@ -910,20 +992,20 @@ internal class NativeCallController(
         }
         val route = screenAudioRoute(snapshot.microphoneEnabled)
         try {
-            track.enabled = !route.screenAudioMuted
             track.setAudioBufferCallback(capturer)
             audioDeviceModule(currentRoom)?.setAudioRecordEnabled(route.recordMicrophone)
             val published =
-                local.publishAudioTrack(
-                    track,
-                    AudioTrackPublishOptions(
-                        name = SCREEN_AUDIO_TRACK_NAME,
-                        base = local.audioTrackPublishDefaults,
-                        source = Track.Source.SCREEN_SHARE_AUDIO,
-                    ),
-                )
+                publishSilenced(currentRoom, track) {
+                    local.publishAudioTrack(
+                        track,
+                        AudioTrackPublishOptions(
+                            name = SCREEN_AUDIO_TRACK_NAME,
+                            base = local.audioTrackPublishDefaults,
+                            source = Track.Source.SCREEN_SHARE_AUDIO,
+                        ),
+                    )
+                }
             if (!published) throw IllegalStateException("screen audio not published")
-            if (route.screenAudioMuted) screenAudioPublication(currentRoom, track)?.muted = true
             screenAudioTrack = track
             screenAudio = capturer
         } catch (_: Exception) {
@@ -935,14 +1017,20 @@ internal class NativeCallController(
         }
     }
 
-    private suspend fun applyScreenAudioRoute(currentRoom: Room, microphoneEnabled: Boolean) {
+    private suspend fun applyScreenAudioRoute(currentRoom: Room, microphoneEnabled: Boolean): Boolean {
         val route = screenAudioRoute(microphoneEnabled)
         val publication = screenAudioTrack?.let { screenAudioPublication(currentRoom, it) }
         if (route.screenAudioMuted) publication?.muted = true
-        if (route.microphoneMuted) currentRoom.localParticipant.setMicrophoneEnabled(false)
+        if (route.microphoneMuted && !publishMicrophone(currentRoom, false)) return false
         audioDeviceModule(currentRoom)?.setAudioRecordEnabled(route.recordMicrophone)
-        if (!route.microphoneMuted) currentRoom.localParticipant.setMicrophoneEnabled(true)
-        if (!route.screenAudioMuted) publication?.muted = false
+        var published = route.microphoneMuted
+        try {
+            if (!published) published = publishMicrophone(currentRoom, true)
+        } finally {
+            if (!published) audioDeviceModule(currentRoom)?.setAudioRecordEnabled(false)
+            if (!published || !route.screenAudioMuted) publication?.muted = false
+        }
+        return published
     }
 
     private fun screenAudioPublication(currentRoom: Room, track: LocalAudioTrack): LocalTrackPublication? =
@@ -1131,9 +1219,10 @@ internal class NativeCallController(
                 return@launch
             }
             try {
-                val previous = keys.getLatestKeyIndex(material.identity)
                 keys.install(material)
-                if (material.keyIndex != previous) refreshSenderKeyIndex(material.identity)
+                if (material.identity == room?.localParticipant?.identity?.value) {
+                    senderCryptors.setKeyIndex(material.keyIndex)
+                }
             } catch (_: Exception) {
                 // A failed install must still settle the invoke, bounded.
                 reject(invoke, NativeCallWire.ERR_UNEXPECTED)
@@ -1229,14 +1318,14 @@ internal class NativeCallController(
 
     private suspend fun movePublisher(backend: NativeCallBackend, invoke: Invoke): Boolean {
         val oldRoom = room
-        if (oldRoom == null) {
+        val callMedia = media
+        if (oldRoom == null || callMedia == null) {
             reject(invoke, NativeCallWire.ERR_UNAVAILABLE)
             return false
         }
         val currentAttempt = ++attempt
         connectJob = coroutineContext.job
-        val microphoneWasEnabled = snapshot.microphoneEnabled
-        val cameraWasEnabled = snapshot.cameraEnabled
+        callMedia.leaveRoom()
         eventJob?.cancel()
         encryptionStates.forgetLocal()
         // The screen share dies with the old room.
@@ -1273,6 +1362,7 @@ internal class NativeCallController(
             }
         runCatching { oldRoom.disconnect() }
         runCatching { oldRoom.release() }
+        senderCryptors.clear()
         try {
             newRoom.connect(backend.url, backend.token)
         } catch (_: Exception) {
@@ -1289,25 +1379,23 @@ internal class NativeCallController(
             return false
         }
         publisherUrl = backend.url
-        val microphoneActive =
-            microphoneWasEnabled &&
-                runCatching { newRoom.localParticipant.setMicrophoneEnabled(true) }.isSuccess
-        val cameraActive =
-            cameraWasEnabled &&
-                runCatching { newRoom.localParticipant.setCameraEnabled(true) }.isSuccess
+        restoreAudioDevices(newRoom)
+        callMedia.connected.complete(newRoom)
+        applySubscriptions()
+        try {
+            callMedia.microphone.settle()
+            callMedia.camera.settle()
+        } catch (_: CancellationException) {
+            reject(invoke, NativeCallWire.ERR_CANCELLED)
+            return false
+        }
         if (currentAttempt != attempt || room !== newRoom) {
             reject(invoke, NativeCallWire.ERR_CANCELLED)
             return false
         }
         transition {
-            copy(
-                connectionState = NativeCallWire.STATE_CONNECTED,
-                microphoneEnabled = microphoneActive,
-                cameraEnabled = cameraActive,
-            ).withCallParticipants()
+            copy(connectionState = NativeCallWire.STATE_CONNECTED).withCallParticipants()
         }
-        applySubscriptions()
-        startCallForegroundService(preferMicrophone = microphoneActive, preferCamera = cameraActive)
         emitSnapshotChanged()
         return true
     }
@@ -1371,21 +1459,12 @@ internal class NativeCallController(
             )
     }
 
-    private fun refreshSenderKeyIndex(identity: String) {
-        val target = room ?: return
-        val manager = target.e2eeManager ?: return
-        val local = target.localParticipant
-        if (local.identity?.value != identity) return
-        for (publication in local.trackPublications.values) {
-            val track = publication.track ?: continue
-            manager.removePublishedTrack(track, publication, local, target)
-            manager.addPublishedTrack(track, publication, local, target)
-        }
-    }
-
     private fun enableE2EE(target: Room, keys: NativeCallE2EEKeys) {
         target.e2eeOptions = E2EEOptions(keyProvider = keys)
         target.audioTrackPublishDefaults = target.audioTrackPublishDefaults.copy(red = false)
+        target.videoTrackPublishDefaults = withoutBackupCodec(target.videoTrackPublishDefaults)
+        target.screenShareTrackPublishDefaults =
+            withoutBackupCodec(target.screenShareTrackPublishDefaults)
     }
 
     private fun callRooms(): List<Room> =
@@ -1490,11 +1569,13 @@ internal class NativeCallController(
                 emitSnapshotChanged()
             }
             is RoomEvent.Reconnecting -> {
+                silenceForReconnect(event.room)
                 if (snapshot.connectionState != NativeCallWire.STATE_CONNECTED) return
                 transition { copy(connectionState = NativeCallWire.STATE_RECONNECTING) }
                 emitSnapshotChanged()
             }
             is RoomEvent.Reconnected -> {
+                applySubscriptions()
                 transition { copy(connectionState = NativeCallWire.STATE_CONNECTED).withCallParticipants() }
                 emitSnapshotChanged()
             }
@@ -1519,6 +1600,10 @@ internal class NativeCallController(
             // reconciles on every remote track lifecycle event so it never
             // retains an unpublished/unsubscribed/replaced track.
             is RoomEvent.TrackPublished -> {
+                (event.publication as? LocalTrackPublication)?.let { publication ->
+                    runCatching { releaseTrack(event.room, publication) }
+                        .onFailure { reportMediaFailure() }
+                }
                 applySubscriptions()
                 applyRemoteProjectionIfChanged(event.participant)
                 videoOverlay.reconcile(callRooms())
@@ -1532,6 +1617,7 @@ internal class NativeCallController(
                     applyParticipantVolumes()
                 }
                 forgetEncryptionState(event.room, event.participant, event.publication.sid)
+                if (event.room === room) senderCryptors.forget(event.publication.sid)
                 applyParticipantStateIfChanged()
                 videoOverlay.reconcile(callRooms())
                 localVideoOverlay.reconcile(room)
@@ -1560,15 +1646,10 @@ internal class NativeCallController(
             is RoomEvent.ActiveSpeakersChanged -> applyParticipantStateIfChanged()
             is RoomEvent.TrackE2EEStateEvent -> {
                 if (event.publication.track == null) return
-                val participant = event.participant
-                if (participant is RemoteParticipant) {
-                    val identity = participant.identity?.value ?: return
-                    encryptionStates.record(identity, event.publication.sid, event.state)
-                } else if (event.room === room) {
-                    encryptionStates.record(null, event.publication.sid, event.state)
-                } else {
-                    return
-                }
+                // The local tracks have their own cryptors; LiveKit's are idle.
+                val participant = event.participant as? RemoteParticipant ?: return
+                val identity = participant.identity?.value ?: return
+                encryptionStates.record(identity, event.publication.sid, event.state)
                 applyParticipantStateIfChanged()
             }
             else -> Unit
@@ -1651,6 +1732,11 @@ internal class NativeCallController(
             ConnectionQuality.UNKNOWN -> null
         }
 
+    private fun reportMediaFailure() {
+        transition { copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
+        emitSnapshotChanged()
+    }
+
     /** Recomputes the remote-only projection after a publication event, skipping
      * local participants and no-op changes (no revision bump, no emit). */
     private fun applyRemoteProjectionIfChanged(participant: Participant? = null) {
@@ -1706,7 +1792,10 @@ internal class NativeCallController(
 
     private fun teardownRoom() {
         microphoneGain.gain = 1f
+        media?.end()
+        media = null
         audioHandler = null
+        chosenRoute = null
         preferredInputId = null
         screenAudio?.releaseAudioResources()
         screenAudio = null
@@ -1727,6 +1816,7 @@ internal class NativeCallController(
         publisherUrl = null
         // Destroy key material and the native provider after every room (and its
         // frame cryptors) is fully released.
+        senderCryptors.clear()
         encryptionStates.clear()
         val endingKeys = e2ee
         e2ee = null
@@ -1754,20 +1844,19 @@ internal class NativeCallController(
     /** The microphone and camera service types are only requested once their
      * runtime permission has already been granted, or startForeground throws on
      * Android 14+; every other type the call needs is unconditional. */
-    private fun startCallForegroundService(
-        preferMicrophone: Boolean,
-        preferCamera: Boolean = false,
-        preferScreenShare: Boolean = snapshot.screenShareEnabled,
-    ) {
+    private fun startCallForegroundService() {
+        val current = media
+        val wantsMicrophone =
+            current?.microphone?.desired == true || screenAudio != null
         val intent =
             Intent(appContext, LivekitMobileForegroundService::class.java)
                 .putExtra(
                     LivekitMobileForegroundService.EXTRA_MICROPHONE,
-                    preferMicrophone && hasMicrophonePermission(),
+                    wantsMicrophone && hasMicrophonePermission(),
                 )
                 .putExtra(
                     LivekitMobileForegroundService.EXTRA_CAMERA,
-                    preferCamera && hasCameraPermission(),
+                    current?.camera?.desired == true && hasCameraPermission(),
                 )
                 .putExtra(LivekitMobileForegroundService.EXTRA_CALL_ID, presentation.callId)
                 .putExtra(LivekitMobileForegroundService.EXTRA_INCOMING_CALL_ID, incomingCallId)
@@ -1782,7 +1871,7 @@ internal class NativeCallController(
                 .putExtra(LivekitMobileForegroundService.EXTRA_PLAYBACK, true)
                 .putExtra(
                     LivekitMobileForegroundService.EXTRA_SCREEN_SHARE,
-                    preferScreenShare,
+                    current?.screenShare?.desired != null,
                 )
         LivekitMobileForegroundService.starts.requested()
         try {
@@ -1812,6 +1901,46 @@ internal class NativeCallController(
         runCatching {
             appContext.stopService(Intent(appContext, LivekitMobileForegroundService::class.java))
         }
+    }
+
+    private class ScreenShareRequest(val consent: Intent, val audio: Boolean)
+
+    /** What one call publishes. A later call gets its own, so it never waits
+     * for an operation still unwinding in the previous call's room. */
+    private inner class CallMedia {
+        var connected = CompletableDeferred<Room>()
+            private set
+
+        val microphone: DesiredState<Boolean> =
+            DesiredState(false, { applyMicrophone(this, it) }) { attempted ->
+                mediaFailed { copy(microphoneEnabled = !attempted) }
+            }
+        val camera: DesiredState<Boolean> =
+            DesiredState(false, { applyCamera(this, it) }) { attempted ->
+                mediaFailed { copy(cameraEnabled = !attempted) }
+            }
+        val screenShare: DesiredState<ScreenShareRequest?> =
+            DesiredState(null, { applyScreenShare(this, it) }) { attempted ->
+                mediaFailed { copy(screenShareEnabled = attempted == null) }
+            }
+
+        /** The screen share dies with the room; the rest follows into the next. */
+        fun leaveRoom() {
+            // Whoever still waits for the room this one replaces waits on.
+            if (connected.isCompleted) connected = CompletableDeferred()
+            screenShare.want(null)
+            microphone.invalidate()
+            camera.invalidate()
+            screenShare.invalidate()
+        }
+
+        fun end() {
+            connected.cancel()
+            connected = CompletableDeferred<Room>().apply { cancel() }
+        }
+
+        private fun mediaFailed(revert: NativeCallSnapshot.() -> NativeCallSnapshot) =
+            mediaChanged { revert().copy(lastErrorCode = NativeCallWire.ERR_MEDIA_FAILED) }
     }
 
     private class SubscriberRoom(val room: Room) {
