@@ -33,11 +33,11 @@ final class CallKitRegionTests: XCTestCase {
         XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: "cn", storefrontCountry: "USA"))
     }
 
-    func testUnknownRegionOrStorefrontIsRestricted() {
-        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: "FR", storefrontCountry: nil))
-        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: nil, storefrontCountry: "FRA"))
-        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: "", storefrontCountry: "FRA"))
-        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: "FR", storefrontCountry: ""))
+    func testUnknownRegionOrStorefrontIsAllowed() {
+        XCTAssertTrue(CallKitRegion.isAllowed(deviceRegion: "FR", storefrontCountry: nil))
+        XCTAssertTrue(CallKitRegion.isAllowed(deviceRegion: nil, storefrontCountry: "FRA"))
+        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: "CN", storefrontCountry: nil))
+        XCTAssertFalse(CallKitRegion.isAllowed(deviceRegion: nil, storefrontCountry: "CHN"))
     }
 
     func testOtherRegionsKeepCallKit() {

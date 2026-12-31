@@ -116,7 +116,7 @@ final class CallKitController: NSObject {
   ///
   /// - CallKit present: the SDK must not touch AVAudioSession and the engine
   ///   stays unavailable until `provider(_:didActivate:)` grants a window.
-  /// - No CallKit (restricted or unknown storefront): nothing will ever grant that window, so
+  /// - No CallKit (restricted region or storefront): nothing will ever grant that window, so
   ///   LiveKit keeps its own automatic session management.
   ///
   /// Set from `Plugin.load()` before any Room connects.
@@ -154,11 +154,12 @@ final class CallKitController: NSObject {
   // MARK: - Init
 
   private var storefrontCountry: String?
+  private var storefrontKnown = false
   private var storefrontTask: Task<Void, Never>?
   private var localeObserver: NSObjectProtocol?
 
   private var regionAllowsCallKit: Bool {
-    CallKitRegion.isAllowed(
+    storefrontKnown && CallKitRegion.isAllowed(
       deviceRegion: Locale.autoupdatingCurrent.regionCode,
       storefrontCountry: storefrontCountry)
   }
@@ -183,7 +184,7 @@ final class CallKitController: NSObject {
     failure != .busy
   }
 
-  /// No CallKit or PushKit objects exist until StoreKit confirms an allowed storefront.
+  /// No CallKit or PushKit objects exist until StoreKit has reported the storefront.
   func start() {
     guard storefrontTask == nil else { return }
     applyAudioSessionOwnership()
@@ -209,6 +210,7 @@ final class CallKitController: NSObject {
 
   private func updateStorefront(_ country: String?) {
     storefrontCountry = country
+    storefrontKnown = true
     refreshRegion()
   }
 
